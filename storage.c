@@ -50,6 +50,7 @@ struct storage_snapshot
 struct storage
 {
     char *path;
+    size_t automatic_limit;
     int directory_fd, lock_fd, journal_fd, snapshots_fd, changed, finished, directory_dirty, force_snapshot, usage_valid, automatic_snapshots;
     uint64_t size, part_size, capacity, sequence, committed_sequence, log_length, checkpoint_slots, parent, max_id;
     size_t root_count, part_count, dirty_count, tail_count, checkpoint_roots;
@@ -809,10 +810,11 @@ static int delete_snapshot_locked(struct storage *storage, struct storage_snapsh
 // Automatic retention affects only generated points; open images and the active parent stay available.
 static int prune_snapshots(struct storage *storage)
 {
+    if (!storage->automatic_limit) return 0;
     size_t count=0;
     for (struct storage_snapshot *entry=storage->snapshots; entry; entry=entry->next)
         if (entry->size && !strncmp(entry->name, "auto-", 5)) count++;
-    for (struct storage_snapshot *entry=storage->snapshots; entry && count > 10; entry=entry->next)
+    for (struct storage_snapshot *entry=storage->snapshots; entry && count > storage->automatic_limit; entry=entry->next)
     {
         int automatic=entry->size && !strncmp(entry->name, "auto-", 5);
         if (!automatic || entry->users || entry->id==storage->parent || entry->protected) continue;
@@ -1198,11 +1200,12 @@ uint64_t storage_size(struct storage *storage)
 }
 
 // Recover current state, select an optional saved branch, and preserve the session's starting point.
-int storage_open(struct storage **result, const char *path, uint64_t size, uint64_t increase, uint64_t split, const char *restore, const uint64_t *protect, size_t protected_count, int automatic_snapshots)
+int storage_open(struct storage **result, const char *path, uint64_t size, uint64_t increase, uint64_t split, const char *restore, const uint64_t *protect, size_t protected_count, int automatic_snapshots, size_t automatic_limit)
 {
     struct storage *storage=calloc(1, sizeof(*storage));
     if (!storage) return -ENOMEM;
     storage->automatic_snapshots=!!automatic_snapshots;
+    storage->automatic_limit=automatic_limit;
     storage->directory_fd=-1; storage->lock_fd=-1; storage->journal_fd=-1; storage->snapshots_fd=-1;
     for (size_t i=0; i < MAX_PARTS; i++) storage->parts[i].fd=-1;
     pthread_mutex_init(&storage->allocation, NULL);

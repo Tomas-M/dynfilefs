@@ -402,6 +402,7 @@ static void usage(const char *program)
     printf("After interruption, the last successful fsync is recovered.\n");
     printf("Read mount_dir/snapshot to list saved names; write 'create NAME', 'delete NAME', 'protect ID' or 'unprotect ID'.\n");
     printf("Write 'rename ID NAME' to rename a point while keeping its identity and saved content.\n");
+    printf("Use --auto-snapshot-limit N (or -o auto_snapshot_limit=N); 0 keeps all automatic points (default).\n");
     printf("Write 'autosnapshot off' or 'autosnapshot on' to control automatic clean-end points for this mount.\n");
     printf("Creation freezes a detected direct loop-mounted ext4/XFS filesystem automatically.\n");
     printf("Saved images are read-only files at mount_dir/snapshots/ID.dat, using stable IDs from snapshots.json.\n");
@@ -424,6 +425,18 @@ static uint64_t parse_size(const char *value)
     return (uint64_t)size*1024*1024;
 }
 
+// Accept an exact nonnegative count; zero retains every automatic point.
+static size_t parse_automatic_limit(const char *value)
+{
+    char *end; errno=0;
+    unsigned long long count=strtoull(value, &end, 10);
+    if (errno || !*value || strspn(value, "0123456789")!=strlen(value) || *end || count>SIZE_MAX)
+    {
+        fprintf(stderr, "Invalid automatic snapshot limit: %s\n", value); exit(1);
+    }
+    return (size_t)count;
+}
+
 // Repeated startup protections cover an existing selection and an independently requested view.
 static void add_protection(const char *text, uint64_t **ids, size_t *count)
 {
@@ -441,7 +454,7 @@ int main(int argc, char **argv)
     if (argc>1 && !strcmp(argv[1], "--metadata")) return durable_command(argc, argv);
     const char *file="", *mount="", *restore=NULL;
     uint64_t *protected_ids=NULL;
-    size_t protected_count=0;
+    size_t protected_count=0, automatic_limit=0;
     const char **hidden=NULL;
     size_t hidden_count=0;
     uint64_t size=0, increase=0, split=0;
@@ -460,13 +473,14 @@ int main(int argc, char **argv)
         {"hide", required_argument, NULL, 'H'},
         {"restore", required_argument, NULL, 'r'},
         {"protect", required_argument, NULL, 'P'},
+        {"auto-snapshot-limit", required_argument, NULL, 'L'},
         {"no-auto-snapshots", no_argument, NULL, 'A'},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0},
     };
     while ((option=getopt_long(argc, argv, "f:m:s:p:o:r:P:dih", options, NULL)) != -1)
     {
-        if (strchr("mspodrPA", option)) mount_options=1;
+        if (strchr("mspodrPAL", option)) mount_options=1;
         switch (option)
         {
             case 'f': file=optarg; break;
@@ -492,6 +506,7 @@ int main(int argc, char **argv)
             case 'r': restore=optarg; break;
             case 'P': add_protection(optarg, &protected_ids, &protected_count); break;
             case 'A': automatic=0; break;
+            case 'L': automatic_limit=parse_automatic_limit(optarg); break;
             case 'h': usage(argv[0]); return 0;
             case 'o':
             {
@@ -503,6 +518,7 @@ int main(int argc, char **argv)
                         size=parse_size(value+5);
                         increase=value[5]=='+' ? size : 0;
                     }
+                    else if (!strncmp(value, "auto_snapshot_limit=", 20)) automatic_limit=parse_automatic_limit(value+20);
                     else if (!strncmp(value, "split=", 6)) split=parse_size(value+6);
                     else if (!strncmp(value, "restore=", 8)) restore=value+8;
                     else if (!strncmp(value, "protect=", 8)) add_protection(value+8, &protected_ids, &protected_count);
@@ -562,7 +578,7 @@ int main(int argc, char **argv)
     int length=snprintf(virtual_path, sizeof(virtual_path), "%s%s", name, disk_path);
     free(name);
     if (length >= (int)sizeof(virtual_path)) { close(virtual_directory); fprintf(stderr, "Mount directory is too long.\n"); return 1; }
-    error=storage_open(&disk, file, size, increase, split, restore, protected_ids, protected_count, automatic);
+    error=storage_open(&disk, file, size, increase, split, restore, protected_ids, protected_count, automatic, automatic_limit);
     free(protected_ids);
     if (error)
     {

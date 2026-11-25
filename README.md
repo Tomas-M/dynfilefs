@@ -6,7 +6,7 @@ is written and can be split to fit FAT32.
 ## Usage
 
 ```sh
-dynfilefs -f storage_file -m mount_dir [-s size_MiB] [-p split_MiB] [-d] [--restore NAME] [--protect ID] [--no-auto-snapshots]
+dynfilefs -f storage_file -m mount_dir [-s size_MiB] [-p split_MiB] [-d] [--restore NAME] [--protect ID] [--no-auto-snapshots] [--auto-snapshot-limit N]
 ```
 
 - `-f`: backing metadata file; data parts use `.0`, `.1`, etc.
@@ -129,7 +129,9 @@ not create duplicate points. Unmount the inner filesystem before dynfilefs so a
 clean-end point includes the filesystem's clean shutdown.
 
 Automatic names have the reserved `auto-` prefix, a UTC timestamp and a unique ID.
-The ten newest automatic live points are retained; open points and the current
+Automatic live points are retained without a limit by default. Set
+`--auto-snapshot-limit N` (or `-o auto_snapshot_limit=N`) to retain the N newest
+automatic live points; 0 means unlimited. Named points are unaffected; open points and the current
 parent are protected, so the limit may temporarily be exceeded. Manually named
 points remain until explicitly deleted. Automatically removed points retain small
 history records but no references to their former data blocks.
@@ -151,7 +153,7 @@ discard by itself: an ordinary later mount continues that working state and can
 save its startup point. A caller implementing discard must persist its own
 baseline choice and explicitly restore that point on the next mount, including
 after a crash. The runtime switch does not change the storage format or the
-normal ten-point retention policy when automatic point creation is enabled.
+configured automatic retention policy when automatic point creation is enabled.
 Applications recovering a filesystem before preserving a pending restore can
 mount with `--no-auto-snapshots`, recover and cleanly unmount the inner filesystem,
 then use `currentMatchesParent` to reuse an identical point or create a new one.

@@ -68,7 +68,7 @@ ssize_t __wrap_pwrite64(int fd, const void *bytes, size_t count, off_t offset)
 static struct storage *open_store(const char *path, uint64_t size, const char *restore)
 {
     struct storage *storage=NULL;
-    assert(!storage_open(&storage, path, size, 0, MIB, restore, NULL, 0, 1));
+    assert(!storage_open(&storage, path, size, 0, MIB, restore, NULL, 0, 1, 10));
     return storage;
 }
 
@@ -401,6 +401,32 @@ static void *read_snapshot(void *argument)
     return NULL;
 }
 
+// A mount can retain unlimited history, then enforce its own smaller limit.
+static void check_retention_limit(const char *path)
+{
+    struct storage *storage=NULL;
+    for (int generation=0; generation<15; generation++)
+    {
+        assert(!storage_open(&storage, path, IMAGE_SIZE, 0, MIB, NULL, NULL, 0, 1, 0));
+        unsigned char value=(unsigned char)(generation+1);
+        assert(storage_write(storage, &value, 1, 0)==1);
+        if (!generation) assert(!storage_snapshot_create(storage, "permanent"));
+        finish_store(storage);
+    }
+    assert(automatic_points(path)>10);
+    assert(!storage_open(&storage, path, 0, 0, MIB, NULL, NULL, 0, 1, 4));
+    assert(automatic_points(path)==4);
+    uint64_t size;
+    assert(!storage_snapshot_stat(storage, point_id(storage, "permanent"), &size));
+    assert(storage_write(storage, "Z", 1, 0)==1);
+    finish_store(storage);
+    assert(automatic_points(path)==4);
+    assert(!storage_open(&storage, path, 0, 0, MIB, NULL, NULL, 0, 1, 1));
+    assert(automatic_points(path)==1);
+    finish_store(storage);
+    puts("PASS: unlimited automatic history, per-mount limits 4 and 1, permanent named points");
+}
+
 // Users and saved data mappings survive concurrent checkpoint barriers.
 static void check_concurrent(const char *path)
 {
@@ -481,7 +507,7 @@ static void check_mount_protection(const char *path)
     write_payload(storage, 'Z'); assert(!storage_sync(storage));
     storage_close(storage); // Interrupted mount: next open must recover and create point eleven.
     storage=NULL;
-    assert(!storage_open(&storage, path, 0, 0, MIB, NULL, &first.id, 1, 1));
+    assert(!storage_open(&storage, path, 0, 0, MIB, NULL, &first.id, 1, 1, 10));
     check_payload(storage, NULL, 'Z');
     check_saved(storage, first.name, 0);
     assert(automatic_points(path)==10);
@@ -503,9 +529,9 @@ static void check_mount_protection(const char *path)
     assert(!storage_snapshot_delete(storage, first.name));
     finish_store(storage);
     storage=NULL;
-    assert(storage_open(&storage, path, 0, 0, MIB, NULL, &first.id, 1, 1)==-ENOENT && !storage);
+    assert(storage_open(&storage, path, 0, 0, MIB, NULL, &first.id, 1, 1, 10)==-ENOENT && !storage);
     uint64_t missing=UINT64_MAX;
-    assert(storage_open(&storage, path, 0, 0, MIB, NULL, &missing, 1, 1)==-ENOENT && !storage);
+    assert(storage_open(&storage, path, 0, 0, MIB, NULL, &missing, 1, 1, 10)==-ENOENT && !storage);
     snapshot_free(&first);
     puts("PASS: exact mount protection survives recovery/finish pruning and expires only at close");
 }
@@ -604,7 +630,7 @@ static void check_mount_snapshot_policy(const char *path)
 {
     struct storage *storage=NULL;
     struct storage_info info;
-    assert(!storage_open(&storage, path, IMAGE_SIZE, 0, MIB, NULL, NULL, 0, 0));
+    assert(!storage_open(&storage, path, IMAGE_SIZE, 0, MIB, NULL, NULL, 0, 0, 10));
     assert(!storage_get_info(storage, &info) && !info.automatic_snapshots && !info.matches_parent);
     write_payload(storage, 'A'); assert(!storage_snapshot_create(storage, "baseline"));
     assert(!storage_get_info(storage, &info) && info.matches_parent);
@@ -615,7 +641,7 @@ static void check_mount_snapshot_policy(const char *path)
     assert(!storage_snapshot_create(storage, "changed"));
     assert(!storage_get_info(storage, &info) && info.matches_parent);
     finish_store(storage); assert(!automatic_points(path));
-    assert(!storage_open(&storage, path, 0, 0, MIB, "baseline", NULL, 0, 0));
+    assert(!storage_open(&storage, path, 0, 0, MIB, "baseline", NULL, 0, 0, 10));
     assert(!storage_get_info(storage, &info) && info.matches_parent);
     check_payload(storage, NULL, 'A'); finish_store(storage); assert(!automatic_points(path));
     puts("PASS: mount-time automatic policy and exact parent equality before/after writes and restore");
@@ -693,6 +719,7 @@ int main(int argc, char **argv)
     assert(mkdtemp(directory));
     assert(snprintf(path, sizeof(path), "%s/lineage", directory) < (int)sizeof(path)); check_lineage(path);
     assert(snprintf(path, sizeof(path), "%s/sessions", directory) < (int)sizeof(path)); check_sessions(path);
+    assert(snprintf(path, sizeof(path), "%s/retention", directory) < (int)sizeof(path)); check_retention_limit(path);
     assert(snprintf(path, sizeof(path), "%s/crash", directory) < (int)sizeof(path)); check_crash(path);
     assert(snprintf(path, sizeof(path), "%s/read-pins", directory) < (int)sizeof(path)); check_read_pins(path);
     assert(snprintf(path, sizeof(path), "%s/faults", directory) < (int)sizeof(path)); check_faults(path);

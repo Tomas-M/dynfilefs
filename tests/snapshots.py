@@ -18,7 +18,7 @@ MiB=1024*1024
 
 # Keep each daemon and its disposable backing storage observable through clean shutdown.
 @contextlib.contextmanager
-def mounted(binary, storage, mount, size=None, restore=None, options=None):
+def mounted(binary, storage, mount, size=None, restore=None, options=None, password=None, interrupt=False):
     mount.mkdir(exist_ok=True)
     log_path=mount.parent/(mount.name+'.log')
     command=[binary, '-d', '-f', str(storage), '-m', str(mount), '-p', '3']
@@ -28,10 +28,15 @@ def mounted(binary, storage, mount, size=None, restore=None, options=None):
         command += ['--restore', restore]
     if options:
         command += ['-o', options]
+    if password is not None:
+        command += ['--password-fd', '0']
     with log_path.open('wb') as log:
-        process=subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        process=subprocess.Popen(command, stdin=subprocess.PIPE if password is not None else None, stdout=log, stderr=subprocess.STDOUT)
         ready=False
         try:
+            if password is not None:
+                process.stdin.write(password+b'\n')
+                process.stdin.close()
             for _ in range(500):
                 if process.poll() is not None or (mount/'virtual.dat').exists():
                     break
@@ -40,6 +45,10 @@ def mounted(binary, storage, mount, size=None, restore=None, options=None):
             ready=True
             yield mount/'virtual.dat'
         finally:
+            if ready and interrupt:
+                process.kill()
+                process.wait(timeout=10)
+                subprocess.run(['umount', str(mount)], check=True, timeout=30)
             if ready and os.path.ismount(mount):
                 # Loop detach can finish its backing-file release after losetup exits.
                 for _ in range(100):
@@ -58,8 +67,11 @@ def mounted(binary, storage, mount, size=None, restore=None, options=None):
                 process.kill()
                 process.wait()
                 raise
-            assert status==0, log_path.read_text(errors='replace')[-4096:]
-            assert not Path(str(storage)+'.lock').exists()
+            if interrupt and ready:
+                assert status!=0 and Path(str(storage)+'.lock').exists()
+            else:
+                assert status==0, log_path.read_text(errors='replace')[-4096:]
+                assert not Path(str(storage)+'.lock').exists()
 
 
 # Mount only images created beneath the test's temporary directory.

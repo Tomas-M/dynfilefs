@@ -336,6 +336,32 @@ int durable_recover(int directory, const char *prefix)
     return result;
 }
 
+// Retire residual plaintext redo bytes only after recovering the canonical record.
+int durable_scrub(int directory, const char *prefix)
+{
+    int lock=transaction_lock(directory, prefix, 1);
+    if (lock<0) return lock;
+    int result=recover_locked(directory, prefix);
+    int fd=result ? result : open_suffix(directory, prefix, ".txn", O_RDWR);
+    if (!result && fd<0 && fd!=-ENOENT) result=fd;
+    if (fd>=0)
+    {
+        struct stat st;
+        if (fstat(fd, &st)) result=-errno;
+        static const unsigned char zero[4096];
+        for (off_t pos=0; !result && pos<st.st_size;)
+        {
+            size_t count=st.st_size-pos<(off_t)sizeof(zero) ? (size_t)(st.st_size-pos) : sizeof(zero);
+            result=write_at(fd, zero, count, pos);
+            pos+=(off_t)count;
+        }
+        if (!result && fsync(fd)) result=-errno;
+        close(fd);
+    }
+    close(lock);
+    return result;
+}
+
 // Boot and desktop policy updates reuse the same durability protocol as snapshot metadata.
 int durable_command(int argc, char **argv)
 {

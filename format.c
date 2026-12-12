@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "format.h"
+#include "crypt.h"
 #include "durable.h"
 #include <dirent.h>
 #include <inttypes.h>
@@ -250,13 +251,47 @@ int snapshot_load(int fd, struct snapshot *snapshot)
     return result;
 }
 
+// An authenticated envelope is required except for old saved records during conversion.
+static int snapshot_decode_crypt(unsigned char *bytes, size_t length, const char *suffix,
+                                 const struct store_crypt *crypt, struct snapshot *snapshot)
+{
+    if (crypt_is_sealed(bytes, length))
+    {
+        if (!crypt) return -ENOKEY;
+        int result=crypt_unseal(crypt, suffix, 0, bytes, length, &bytes, &length);
+        if (result) return result;
+    }
+    else if (crypt && (crypt_mode(crypt)==STORAGE_ENCRYPTED || strncmp(suffix, ".snapshots/", 11))) return -EBADMSG;
+    return snapshot_decode(bytes, length, snapshot);
+}
+
 // Offline readers see committed redo records without publishing recovery writes.
-int snapshot_read_at(int directory, const char *path, const char *suffix, struct snapshot *snapshot)
+int snapshot_read_crypt(int directory, const char *path, const char *suffix, const struct store_crypt *crypt, struct snapshot *snapshot)
 {
     char name[PATH_MAX]; int result=storage_name(name, path, suffix);
     unsigned char *bytes=NULL; size_t length=0;
     if (!result) result=durable_read(directory, path, name, &bytes, &length);
-    if (!result) result=snapshot_decode(bytes, length, snapshot);
+    if (!result) result=snapshot_decode_crypt(bytes, length, suffix, crypt, snapshot);
+    free(bytes);
+    return result;
+}
+
+// Read native plaintext metadata for callers with no key context.
+int snapshot_read_at(int directory, const char *path, const char *suffix, struct snapshot *snapshot)
+{
+    return snapshot_read_crypt(directory, path, suffix, NULL, snapshot);
+}
+
+// Use the authoritative main record to choose whether the key header is relevant.
+int snapshot_open(int directory, const char *path, const char *password, struct store_crypt **crypt, struct snapshot *snapshot)
+{
+    unsigned char *bytes=NULL; size_t length=0;
+    *crypt=NULL;
+    int result=durable_read(directory, path, path, &bytes, &length);
+    if (!result && length>=8 && !memcmp(bytes, "DYNFSENC", 8)) result=-ENOTSUP;
+    if (!result && crypt_is_sealed(bytes, length)) result=crypt_open(crypt, directory, path, password);
+    if (!result) result=snapshot_decode_crypt(bytes, length, "", *crypt, snapshot);
+    if (result) { crypt_close(*crypt); *crypt=NULL; }
     free(bytes);
     return result;
 }
@@ -304,14 +339,15 @@ int snapshot_write(int fd, const struct snapshot *snapshot)
 }
 
 // Keep a complete durable redo image before touching the canonical inode.
-int snapshot_replace(int directory, const char *path, const char *suffix, const struct snapshot *snapshot, int *published)
+int snapshot_replace_crypt(int directory, const char *path, const char *suffix, const struct snapshot *snapshot,
+                           const struct store_crypt *crypt, int padding, int *published)
 {
     if (directory==AT_FDCWD)
     {
         // Store redo names relative to the same pinned parent used by later mounts.
         int parent=-1; char *base=NULL;
         int result=storage_path(path, &parent, &base);
-        if (!result) result=snapshot_replace(parent, base, suffix, snapshot, published);
+        if (!result) result=snapshot_replace_crypt(parent, base, suffix, snapshot, crypt, padding, published);
         if (parent>=0) close(parent);
         free(base); return result;
     }
@@ -319,7 +355,35 @@ int snapshot_replace(int directory, const char *path, const char *suffix, const 
     unsigned char *bytes=NULL; size_t length=0; char name[PATH_MAX];
     int result=storage_name(name, path, suffix);
     if (!result) result=snapshot_encode(snapshot, &bytes, &length);
-    if (!result) result=durable_write(directory, path, name, bytes, length, -1, -1, published);
+    if (!result && crypt)
+    {
+        unsigned char *sealed=NULL;
+        result=crypt_seal(crypt, suffix, 0, bytes, length, &sealed);
+        free(bytes); bytes=sealed; length+=CRYPT_RECORD_OVERHEAD;
+    }
+    if (!result) result=durable_write(directory, path, name, bytes, length, padding, -1, published);
+    free(bytes);
+    return result;
+}
+
+// Preserve the format-600 publication path used by migration and offline fixtures.
+int snapshot_replace(int directory, const char *path, const char *suffix, const struct snapshot *snapshot, int *published)
+{
+    return snapshot_replace_crypt(directory, path, suffix, snapshot, NULL, -1, published);
+}
+
+// Re-publish a saved record in the target representation and erase its old padded tail.
+int snapshot_convert_crypt(int directory, const char *path, const char *suffix, const struct store_crypt *crypt)
+{
+    char name[PATH_MAX]; int result=storage_name(name, path, suffix);
+    unsigned char *bytes=NULL; size_t length=0;
+    if (!result) result=durable_read(directory, path, name, &bytes, &length);
+    int encrypt=crypt_mode(crypt)==STORAGE_ENCRYPTING;
+    int different=crypt_is_sealed(bytes, length)!=encrypt;
+    struct snapshot saved={0};
+    if (!result) result=snapshot_decode_crypt(bytes, length, suffix, crypt, &saved);
+    if (!result && different) result=snapshot_replace_crypt(directory, path, suffix, &saved, encrypt ? crypt : NULL, 0, NULL);
+    snapshot_free(&saved);
     free(bytes);
     return result;
 }
@@ -340,7 +404,7 @@ static int add_snapshot_id(uint64_t id, uint64_t **ids, size_t *count, size_t *c
 }
 
 // Include a newly committed point whose directory entry was interrupted before publication.
-int snapshot_ids(int directory, const char *path, uint64_t **ids, size_t *count)
+int snapshot_ids_crypt(int directory, const char *path, const struct store_crypt *crypt, uint64_t **ids, size_t *count)
 {
     *ids=NULL; *count=0;
     char folder[PATH_MAX]; int result=storage_name(folder, path, ".snapshots");
@@ -369,7 +433,7 @@ int snapshot_ids(int directory, const char *path, uint64_t **ids, size_t *count)
     size_t prefix=strlen(folder);
     if (!result && bytes && !strncmp(pending, folder, prefix) && pending[prefix]=='/')
     {
-        struct snapshot saved={0}; result=snapshot_decode(bytes, length, &saved);
+        struct snapshot saved={0}; result=snapshot_decode_crypt(bytes, length, pending+strlen(path), crypt, &saved);
         char suffix[64], name[PATH_MAX]; snprintf(suffix, sizeof(suffix), ".snapshots/%016" PRIx64 ".snap", saved.id);
         if (!result) result=storage_name(name, path, suffix);
         if (!result && (!saved.id || strcmp(name, pending))) result=-EIO;
@@ -381,6 +445,12 @@ int snapshot_ids(int directory, const char *path, uint64_t **ids, size_t *count)
     free(bytes);
     if (result) { free(*ids); *ids=NULL; *count=0; }
     return result;
+}
+
+// Plaintext callers share the same directory and committed-redo enumeration.
+int snapshot_ids(int directory, const char *path, uint64_t **ids, size_t *count)
+{
+    return snapshot_ids_crypt(directory, path, NULL, ids, count);
 }
 
 // Initial creation and conversion publish directly to the committed main file.

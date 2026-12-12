@@ -14,10 +14,10 @@ import time
 
 # Keep each benchmark's backing files in its selected filesystem.
 @contextlib.contextmanager
-def mounted(binary, root, trace=None):
+def mounted(binary, root, trace=None, part_size=32):
     mount=root/'mount'
     mount.mkdir(exist_ok=True)
-    command=[binary, '-f', str(root/'storage'), '-m', str(mount), '-s', '512', '-p', '32']
+    command=[binary, '-f', str(root/'storage'), '-m', str(mount), '-s', '512', '-p', str(part_size)]
     traced=None
     if trace:
         traced=subprocess.Popen(['strace', '-f', '-c', '-e', 'trace=pread64,pwrite64,preadv,pwritev,preadv2,pwritev2,fsync,msync,splice', '-o', str(trace), *command], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -43,6 +43,11 @@ def mounted(binary, root, trace=None):
                 fcntl.flock(lock, fcntl.LOCK_EX)
         if traced:
             traced.wait(timeout=15)
+        # FAT can still be releasing writable files after the storage lock disappears.
+        deadline=time.monotonic()+30
+        while str(root/'storage').encode()+b'\0' in process_args(Path('/proc')/str(pid)):
+            if time.monotonic()>deadline: raise TimeoutError('Unmounted benchmark daemon did not exit')
+            time.sleep(.01)
 
 
 # Ignore unrelated processes that exit while /proc is being enumerated.

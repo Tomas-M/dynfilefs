@@ -13,6 +13,7 @@ struct snapshot
     uint64_t id, parent, created;
     char name[DYN_NAME_MAX+1];
 };
+struct store_crypt;
 
 int read_at(int fd, void *buffer, size_t size, off_t offset);
 int write_at(int fd, const void *buffer, size_t size, off_t offset);
@@ -32,6 +33,12 @@ int snapshot_ids(int directory, const char *path, uint64_t **ids, size_t *count)
 int snapshot_write(int fd, const struct snapshot *snapshot);
 int snapshot_replace(int directory, const char *path, const char *suffix, const struct snapshot *snapshot, int *published);
 int snapshot_publish(int directory, const char *path, const struct snapshot *snapshot);
+int snapshot_open(int directory, const char *path, const char *password, struct store_crypt **crypt, struct snapshot *snapshot);
+int snapshot_read_crypt(int directory, const char *path, const char *suffix, const struct store_crypt *crypt, struct snapshot *snapshot);
+int snapshot_replace_crypt(int directory, const char *path, const char *suffix, const struct snapshot *snapshot,
+                           const struct store_crypt *crypt, int padding, int *published);
+int snapshot_ids_crypt(int directory, const char *path, const struct store_crypt *crypt, uint64_t **ids, size_t *count);
+int snapshot_convert_crypt(int directory, const char *path, const char *suffix, const struct store_crypt *crypt);
 void snapshot_free(struct snapshot *snapshot);
 int migration_convert(int directory, const char *path);
 

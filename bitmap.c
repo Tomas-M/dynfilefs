@@ -24,6 +24,13 @@ static void set_used(struct block_map *map, size_t word, uint64_t bits)
 // Index words by their longest free run; links store word+1 so zero means absent.
 static void set_available(struct block_map *map, size_t word, uint64_t bits)
 {
+    uint64_t first=(uint64_t)word*64;
+    if (map->held_end>first && map->held_first<first+64 && map->held_first<map->held_end)
+    {
+        unsigned begin=map->held_first>first ? (unsigned)(map->held_first-first) : 0;
+        unsigned end=map->held_end-first<64 ? (unsigned)(map->held_end-first) : 64;
+        bits&=~word_mask(begin, end-begin);
+    }
     unsigned length=0, previous=map->free_run[word];
     for (uint64_t run=bits; run; run&=run<<1) length++;
     map->free_bits[word]=bits;
@@ -250,10 +257,10 @@ void map_release(struct block_map *map, uint64_t first, uint64_t count)
     }
 }
 
-// Every saved, checkpointed or deferred-read reference requires copy-on-write.
+// Saved, checkpointed, deferred-read and converting references require copy-on-write.
 int map_protected(const struct block_map *map, uint64_t slot)
 {
-    return map_test(map->read_pins, slot) || map_test(map->checkpoint, slot) || map_test(map->snapshots, slot);
+    return map_held(map, slot) || map_test(map->read_pins, slot) || map_test(map->checkpoint, slot) || map_test(map->snapshots, slot);
 }
 
 // Update changed checkpoint words and expose only blocks released by the old checkpoint.
@@ -291,6 +298,22 @@ void map_pin_read(struct block_map *map, uint64_t first, uint64_t count)
         first+=length;
         count-=length;
     }
+}
+
+// Remove a backed range from allocation without adding it to any persistent mapping.
+void map_hold(struct block_map *map, uint64_t first, uint64_t count)
+{
+    map->held_first=first; map->held_end=first+count;
+    for (size_t word=(size_t)(first/64); word<=(first+count-1)/64; word++)
+        set_available(map, word, map->free_bits[word]);
+}
+
+// Re-expose only slots still unreferenced once the in-place write is complete.
+void map_unhold(struct block_map *map)
+{
+    uint64_t first=map->held_first, count=map->held_end-first;
+    map->held_first=0; map->held_end=0;
+    map_make_available(map, first, count);
 }
 
 // Count allocator-ready slots, excluding shared and protected blocks and physical-file gaps.

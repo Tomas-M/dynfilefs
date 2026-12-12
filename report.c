@@ -169,6 +169,8 @@ int snapshot_report(const struct snapshot_record *records, size_t count, uint64_
 // Use the same exact capacity fields for offline inspection and the live stats file.
 int storage_info_report(const struct storage_info *info, int json, char **result)
 {
+    const char *modes[]={"plain", "encrypting", "encrypted", "decrypting"};
+    int show_encryption=info->automatic_snapshots>=0 || info->encryption!=STORAGE_PLAIN;
     const char *automatic="null";
     if (info->automatic_snapshots >= 0) automatic=info->automatic_snapshots ? "true" : "false";
     const char *same="null";
@@ -183,7 +185,13 @@ int storage_info_report(const struct storage_info *info, int json, char **result
             ",\"split\":%" PRIu64 ",\"splitMiB\":%" PRIu64 ",\"blockSize\":%d,\"reusableBytes\":%" PRIu64
             ",\"currentParent\":", info->version, info->size, info->size/1048576, info->split, info->split/1048576,
             DYN_BLOCK_SIZE, info->reusable);
-        write_id(stream, info->parent); fprintf(stream, ",\"automaticSnapshots\":%s,\"currentMatchesParent\":%s}\n", automatic, same);
+        write_id(stream, info->parent); fprintf(stream, ",\"automaticSnapshots\":%s,\"currentMatchesParent\":%s", automatic, same);
+        if (show_encryption)
+        {
+            fprintf(stream, ",\"encryption\":\"%s\",\"conversionPercent\":%u", modes[info->encryption], info->encryption_percent);
+            if (info->conversion_error) fprintf(stream, ",\"conversionError\":%d", -info->conversion_error);
+        }
+        fputs("}\n", stream);
     }
     else
     {
@@ -194,6 +202,11 @@ int storage_info_report(const struct storage_info *info, int json, char **result
         else fputs("none\n", stream);
         fprintf(stream, "automaticSnapshots:%s\n", info->automatic_snapshots < 0 ? "none" : automatic);
         fprintf(stream, "currentMatchesParent:%s\n", info->matches_parent < 0 ? "none" : same);
+        if (show_encryption)
+        {
+            fprintf(stream, "encryption:%s\nconversionPercent:%u\n", modes[info->encryption], info->encryption_percent);
+            if (info->conversion_error) fprintf(stream, "conversionError:%d\n", -info->conversion_error);
+        }
     }
     int error=ferror(stream) ? -EIO : 0;
     if (fclose(stream) && !error) error=-errno;

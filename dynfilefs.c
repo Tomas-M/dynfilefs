@@ -15,11 +15,17 @@
 #include <inttypes.h>
 #include <limits.h>
 #include <pthread.h>
+#include <signal.h>
+#include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statfs.h>
+#include <termios.h>
+#include <time.h>
 #include <unistd.h>
 #include "storage.h"
+#include "crypt.h"
 #include "format.h"
 #include "durable.h"
 #include "freeze.h"
@@ -31,10 +37,47 @@ static const char *snapshot_path="/snapshot";
 static const char *snapshots_path="/snapshots";
 static const char *stats_path="/stats";
 static const char *history_path="/snapshots.json";
+static const char *encryption_path="/encryption";
 static char virtual_path[PATH_MAX];
 static int virtual_directory=-1;
 static pthread_mutex_t snapshot_commands=PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t conversion_mutex=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t conversion_wake=PTHREAD_COND_INITIALIZER;
+static pthread_t conversion_worker;
+static int conversion_started, conversion_stop, conversion_requested;
+#define PASSWORD_MAX 1024
+#define FUSE_FILESYSTEM_MAGIC 0x65735546
 struct name_list { char *bytes; size_t length; };
+
+// Yield between batches and sleep when there is no conversion to work on.
+static void *convert_background(void *unused)
+{
+    (void)unused;
+    pthread_mutex_lock(&conversion_mutex);
+    while (!conversion_stop)
+    {
+        conversion_requested=0;
+        pthread_mutex_unlock(&conversion_mutex);
+        int result=storage_convert_encryption(disk);
+        pthread_mutex_lock(&conversion_mutex);
+        if (conversion_stop || conversion_requested) continue;
+        if (!result) pthread_cond_wait(&conversion_wake, &conversion_mutex);
+        else
+        {
+            struct timespec deadline;
+            clock_gettime(CLOCK_REALTIME, &deadline);
+            if (result<0) deadline.tv_sec++;
+            else
+            {
+                deadline.tv_nsec+=2000000;
+                if (deadline.tv_nsec>=1000000000) { deadline.tv_nsec-=1000000000; deadline.tv_sec++; }
+            }
+            pthread_cond_timedwait(&conversion_wake, &conversion_mutex, &deadline);
+        }
+    }
+    pthread_mutex_unlock(&conversion_mutex);
+    return NULL;
+}
 
 // Exact IDs are shared by startup, protection and immutable image paths.
 static uint64_t parse_id(const char *text)
@@ -97,6 +140,10 @@ static int dynfilefs_getattr(const char *path, struct stat *st, struct fuse_file
         st->st_nlink=1;
         st->st_size=storage_size(disk);
     }
+    else if (!strcmp(path, encryption_path))
+    {
+        st->st_mode=S_IFREG|0200; st->st_nlink=1; st->st_uid=getuid(); st->st_gid=getgid();
+    }
     else if (text_file(path))
     {
         st->st_mode=S_IFREG|0400;
@@ -139,7 +186,7 @@ static int dynfilefs_readdir(const char *path, void *buffer, fuse_fill_dir_t fil
 {
     if (offset < 0) return -EINVAL;
     if (strcmp(path, "/") && strcmp(path, snapshots_path)) return -ENOENT;
-    const char *entries[]={".", "..", disk_path+1, snapshot_path+1, snapshots_path+1, stats_path+1, history_path+1};
+    const char *entries[]={".", "..", disk_path+1, snapshot_path+1, snapshots_path+1, stats_path+1, history_path+1, encryption_path+1};
     size_t count=!strcmp(path, "/") ? sizeof(entries)/sizeof(*entries) : 2;
     for (size_t i=0; i < count; i++)
         if ((off_t)i >= offset && fill(buffer, entries[i], NULL, i+1, 0)) return 0;
@@ -164,6 +211,12 @@ static int dynfilefs_readdir(const char *path, void *buffer, fuse_fill_dir_t fil
 static int dynfilefs_open(const char *path, struct fuse_file_info *fi)
 {
     if (!strcmp(path, disk_path)) return 0;
+    if (!strcmp(path, encryption_path))
+    {
+        if (fuse_get_context()->uid!=getuid() || (fi->flags&O_ACCMODE)!=O_WRONLY) return -EACCES;
+        fi->direct_io=1;
+        return 0;
+    }
     if (text_file(path))
     {
         int writable=(fi->flags&O_ACCMODE)!=O_RDONLY || (fi->flags&O_TRUNC);
@@ -200,14 +253,16 @@ static int dynfilefs_release(const char *path, struct fuse_file_info *fi)
     return 0;
 }
 
-// Negotiate large requests and descriptor-backed direct reads.
+// Start conversion after FUSE has daemonized, keeping I/O buffers owned by FUSE.
 static void *dynfilefs_init(struct fuse_conn_info *connection, struct fuse_config *config)
 {
     connection->max_read=1024*1024;
     if (connection->max_write > 1024*1024) connection->max_write=1024*1024;
-    connection->want|=connection->capable&(FUSE_CAP_SPLICE_WRITE|FUSE_CAP_SPLICE_MOVE);
     config->entry_timeout=0;
     config->attr_timeout=0;
+    int error=pthread_create(&conversion_worker, NULL, convert_background, NULL);
+    if (error) fprintf(stderr, "Cannot start conversion worker: %s\n", strerror(error));
+    else conversion_started=1;
     return NULL;
 }
 
@@ -233,6 +288,28 @@ static int dynfilefs_read(const char *path, char *buffer, size_t size, off_t off
 static int dynfilefs_write(const char *path, const char *buffer, size_t size, off_t offset, struct fuse_file_info *fi)
 {
     if (!strcmp(path, disk_path)) return storage_write(disk, buffer, size, offset);
+    if (!strcmp(path, encryption_path))
+    {
+        if (fuse_get_context()->uid!=getuid()) return -EACCES;
+        int complete=offset==0 && size && size<=PASSWORD_MAX+1;
+        if (!complete || memchr(buffer, 0, size)) return -EINVAL;
+        if (!conversion_started) return -EAGAIN;
+        char password[PASSWORD_MAX+1];
+        memcpy(password, buffer+1, size-1); password[size-1]=0;
+        int result=-EINVAL;
+        if (buffer[0]=='D' && size==1) result=storage_decrypt(disk);
+        if (buffer[0]=='E' && size>1) result=storage_encrypt(disk, password);
+        if (buffer[0]=='P' && size>1) result=storage_change_password(disk, password);
+        sodium_memzero(password, sizeof(password));
+        if (!result)
+        {
+            pthread_mutex_lock(&conversion_mutex);
+            conversion_requested=1;
+            pthread_cond_signal(&conversion_wake);
+            pthread_mutex_unlock(&conversion_mutex);
+        }
+        return result ? result : (int)size;
+    }
     if (!strcmp(path, snapshot_path))
     {
         if (!size) return 0;
@@ -283,53 +360,12 @@ static int dynfilefs_write(const char *path, const char *buffer, size_t size, of
     return -ENOENT;
 }
 
-// Splice only complete contiguous direct reads; holes and partial tails use memory.
-static int dynfilefs_read_buf(const char *path, struct fuse_bufvec **result, size_t size, off_t offset, struct fuse_file_info *fi)
-{
-    if (offset < 0) return -EINVAL;
-    int working=!strcmp(path, disk_path);
-    uint64_t length;
-    uint64_t id=snapshot_id(path);
-    if (working) length=storage_size(disk);
-    else if (text_file(path)) length=((struct name_list *)(uintptr_t)fi->fh)->length;
-    else if (id) length=storage_snapshot_size((struct storage_snapshot *)(uintptr_t)fi->fh);
-    else return -ENOENT;
-    if ((uint64_t)offset >= length) size=0;
-    else if (size > length-(uint64_t)offset) size=length-(uint64_t)offset;
-    struct fuse_bufvec *buffer=malloc(sizeof(*buffer));
-    if (!buffer) return -ENOMEM;
-    *buffer=FUSE_BUFVEC_INIT(size);
-    if (working && size > 8192 && (fi->flags&O_DIRECT))
-    {
-        int fd;
-        off_t position;
-        int complete=storage_read_extent(disk, offset, size, &fd, &position);
-        if (complete < 0) { free(buffer); return complete; }
-        if (complete)
-        {
-            buffer->buf[0].flags=FUSE_BUF_IS_FD|FUSE_BUF_FD_SEEK|FUSE_BUF_FD_RETRY;
-            buffer->buf[0].fd=fd;
-            buffer->buf[0].pos=position;
-        }
-    }
-    if (size && !(buffer->buf[0].flags&FUSE_BUF_IS_FD))
-    {
-        buffer->buf[0].mem=malloc(size);
-        if (!buffer->buf[0].mem) { free(buffer); return -ENOMEM; }
-        int count=dynfilefs_read(path, buffer->buf[0].mem, size, offset, fi);
-        if (count < 0) { free(buffer->buf[0].mem); free(buffer); return count; }
-        buffer->buf[0].size=count;
-    }
-    *result=buffer;
-    return 0;
-}
-
 // Synchronization preserves the latest recoverable working state.
 static int dynfilefs_fsync(const char *path, int datasync, struct fuse_file_info *fi)
 {
     if (!strcmp(path, disk_path)) return storage_sync(disk);
     uint64_t id=snapshot_id(path);
-    return text_file(path) || id ? 0 : -ENOENT;
+    return text_file(path) || id || !strcmp(path, encryption_path) ? 0 : -ENOENT;
 }
 
 // Keep sizes fixed; shell redirection must not change a control before its write.
@@ -337,7 +373,7 @@ static int dynfilefs_truncate(const char *path, off_t size, struct fuse_file_inf
 {
     if (!strcmp(path, disk_path)) return 0;
     uint64_t id=snapshot_id(path);
-    if (!strcmp(path, snapshot_path)) return size ? -EINVAL : 0;
+    if (!strcmp(path, snapshot_path) || !strcmp(path, encryption_path)) return size ? -EINVAL : 0;
     return text_file(path) || id ? -EROFS : -ENOENT;
 }
 
@@ -367,7 +403,6 @@ static const struct fuse_operations operations={
     .release=dynfilefs_release,
     .read=dynfilefs_read,
     .write=dynfilefs_write,
-    .read_buf=dynfilefs_read_buf,
     .fsync=dynfilefs_fsync,
     .truncate=dynfilefs_truncate,
     .chmod=dynfilefs_chmod,
@@ -377,10 +412,11 @@ static const struct fuse_operations operations={
 // Keep command help aligned with the physical split limit and session semantics.
 static void usage(const char *program)
 {
-    printf("DynFileFS 6.05 (storage format %d)\n\n", DYN_FORMAT);
+    printf("DynFileFS 6.05 (storage formats %d and %d)\n\n", DYN_FORMAT, CRYPT_FORMAT);
     printf("usage: %s -f storage_file -m mount_dir [-s size_MiB] [-p split_MiB] [-d] [--restore NAME] [--protect ID]\n", program);
     printf("       %s -o size=size_MiB,split=split_MiB storage_file mount_dir\n", program);
     printf("       %s -f storage_file --info|--snapshots [--json]\n", program);
+    printf("       %s --encrypt|--decrypt|--change-password mount_dir [--password-fd FD]\n", program);
     printf("\n");
     printf("  -f, --file PATH       Storage metadata file; data parts use .0, .1, ...\n");
     printf("  -m, --mountdir PATH   Empty mount directory for virtual.dat and snapshot controls.\n");
@@ -396,6 +432,10 @@ static void usage(const char *program)
     printf("  --restore NAME       Start from a saved point; also available as -o restore=NAME.\n");
     printf("  --protect ID         Retain an exact snapshot ID throughout this mount; repeat for more IDs.\n");
     printf("  --no-auto-snapshots  Mount without automatic startup or clean-end snapshots.\n");
+    printf("  --password-fd FD     Read the passphrase from this open descriptor, one line or EOF.\n");
+    printf("  --encrypt DIR        Encrypt the mounted store in place in the background.\n");
+    printf("  --decrypt DIR        Decrypt the mounted store in place in the background.\n");
+    printf("  --change-password DIR  Replace the passphrase on a mounted encrypted store.\n");
     printf("\nFormat-500 storage converts automatically on its first mount.\n");
     printf("By default each session starts at a saved point; a changed clean unmount creates a new one.\n");
     printf("The latest ten automatic points are retained; manually named points stay until deleted.\n");
@@ -408,6 +448,105 @@ static void usage(const char *program)
     printf("Saved images are read-only files at mount_dir/snapshots/ID.dat, using stable IDs from snapshots.json.\n");
     printf("Read stats and snapshots.json for live JSON capacity and history reports.\n");
     printf("An open saved image cannot be deleted; reusable blocks are consumed before growing parts.\n");
+}
+
+static volatile sig_atomic_t password_signal;
+
+// Let the prompt restore echo before forwarding an interruption to the caller.
+static void interrupt_password(int signal)
+{
+    password_signal=signal;
+}
+
+// Read one bounded passphrase without using argv, the environment or terminal echo.
+static int read_password(int fd, const char *prompt, char password[PASSWORD_MAX+1])
+{
+    struct termios saved;
+    const int signals[]={SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGTSTP};
+    struct sigaction previous[sizeof(signals)/sizeof(*signals)], action={.sa_handler=interrupt_password};
+    size_t installed=0;
+    int terminal=fd<0, result=0, echo_disabled=0;
+    if (terminal)
+    {
+        fd=open("/dev/tty", O_RDWR|O_CLOEXEC);
+        if (fd<0) return -errno;
+        if (tcgetattr(fd, &saved)) { result=-errno; close(fd); return result; }
+        password_signal=0;
+        sigemptyset(&action.sa_mask);
+        while (installed<sizeof(signals)/sizeof(*signals))
+        {
+            if (sigaction(signals[installed], &action, &previous[installed])) { result=-errno; break; }
+            installed++;
+        }
+        struct termios hidden=saved; hidden.c_lflag&=~ECHO;
+        if (!result && tcsetattr(fd, TCSAFLUSH, &hidden)) result=-errno;
+        else if (!result) echo_disabled=1;
+        if (!result && write(fd, prompt, strlen(prompt))<0) result=-errno;
+    }
+    size_t size=0;
+    while (!result && (!terminal || !password_signal))
+    {
+        ssize_t count=read(fd, password+size, 1);
+        if (count<0 && errno==EINTR) continue;
+        if (count<0) { result=-errno; break; }
+        if (!count || password[size]=='\n') break;
+        if (!password[size] || size==PASSWORD_MAX) { result=-EINVAL; break; }
+        size++;
+    }
+    password[size]=0;
+    if (echo_disabled)
+    {
+        if (tcsetattr(fd, TCSAFLUSH, &saved) && !result) result=-errno;
+        if (write(fd, "\n", 1)<0 && !result) result=-errno;
+    }
+    close(fd);
+    for (size_t i=0; i<installed; i++) sigaction(signals[i], &previous[i], NULL);
+    if (terminal && password_signal)
+    {
+        sodium_memzero(password, PASSWORD_MAX+1);
+        return -EINTR;
+    }
+    return result;
+}
+
+// Send one command to the owner-only FUSE control file.
+static int encryption_command(int action, const char *mount, int password_fd)
+{
+    char command[PASSWORD_MAX+2]={(char)action}, path[PATH_MAX];
+    int error=storage_name(path, mount, encryption_path), fd=-1;
+    if (!error)
+    {
+        fd=open(path, O_WRONLY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+        struct statfs fs;
+        struct stat st;
+        if (fd<0 || fstatfs(fd, &fs) || fstat(fd, &st)) error=-errno;
+        else
+        {
+            int control=st.st_mode==(S_IFREG|0200) && !st.st_size && st.st_uid==getuid();
+            if (fs.f_type!=FUSE_FILESYSTEM_MAGIC || !control) error=-ENODEV;
+        }
+    }
+    if (!error && action!='D') error=read_password(password_fd, "New passphrase: ", command+1);
+    if (!error && action!='D' && !command[1]) error=-ENOKEY;
+    if (!error && action!='D' && password_fd<0)
+    {
+        char confirmation[PASSWORD_MAX+1];
+        error=read_password(-1, "Confirm passphrase: ", confirmation);
+        if (!error && strcmp(command+1, confirmation)) error=-EINVAL;
+        sodium_memzero(confirmation, sizeof(confirmation));
+    }
+    if (!error)
+    {
+        size_t length=strlen(command);
+        ssize_t count=write(fd, command, length);
+        if (count<0) error=-errno;
+        else if ((size_t)count!=length) error=-EIO;
+    }
+    if (fd>=0) close(fd);
+    sodium_memzero(command, sizeof(command));
+    if (error==-ENOKEY) fprintf(stderr, "A nonempty passphrase is required.\n");
+    else if (error) fprintf(stderr, "Encryption command failed: %s\n", strerror(-error));
+    return !!error;
 }
 
 // Parse MiB without allowing overflow of the signed file-offset range.
@@ -452,13 +591,14 @@ static void add_protection(const char *text, uint64_t **ids, size_t *count)
 int main(int argc, char **argv)
 {
     if (argc>1 && !strcmp(argv[1], "--metadata")) return durable_command(argc, argv);
-    const char *file="", *mount="", *restore=NULL;
+    const char *file="", *mount="", *restore=NULL, *conversion_mount=NULL;
     uint64_t *protected_ids=NULL;
     size_t protected_count=0, automatic_limit=0;
     const char **hidden=NULL;
     size_t hidden_count=0;
     uint64_t size=0, increase=0, split=0;
     int debug=0, info=0, snapshots=0, json=0, tsv=0, automatic=1, mount_options=0, option;
+    int password_fd=-1, action=0;
     static const struct option options[]={
         {"options", required_argument, NULL, 'o'},
         {"file", required_argument, NULL, 'f'},
@@ -475,6 +615,10 @@ int main(int argc, char **argv)
         {"protect", required_argument, NULL, 'P'},
         {"auto-snapshot-limit", required_argument, NULL, 'L'},
         {"no-auto-snapshots", no_argument, NULL, 'A'},
+        {"password-fd", required_argument, NULL, 'K'},
+        {"encrypt", required_argument, NULL, 'E'},
+        {"decrypt", required_argument, NULL, 'D'},
+        {"change-password", required_argument, NULL, 'C'},
         {"help", no_argument, NULL, 'h'},
         {NULL, 0, NULL, 0},
     };
@@ -507,6 +651,22 @@ int main(int argc, char **argv)
             case 'P': add_protection(optarg, &protected_ids, &protected_count); break;
             case 'A': automatic=0; break;
             case 'L': automatic_limit=parse_automatic_limit(optarg); break;
+            case 'K':
+            {
+                char *end;
+                errno=0;
+                long fd=strtol(optarg, &end, 10);
+                int parsed=!errno && end!=optarg && !*end;
+                int valid_fd=fd>=0 && fd<=INT_MAX;
+                if (!parsed || !valid_fd || password_fd>=0)
+                { fprintf(stderr, "Invalid password descriptor.\n"); return 1; }
+                password_fd=(int)fd;
+                break;
+            }
+            case 'E': case 'D': case 'C':
+                if (action) { fprintf(stderr, "Specify one encryption command.\n"); return 1; }
+                action=option=='C' ? 'P' : option; conversion_mount=optarg;
+                break;
             case 'h': usage(argv[0]); return 0;
             case 'o':
             {
@@ -528,6 +688,15 @@ int main(int argc, char **argv)
             default: fprintf(stderr, "Try '%s --help' for usage.\n", argv[0]); return 1;
         }
     }
+    if (action)
+    {
+        int report=info || snapshots || json;
+        int unexpected_options=mount_options || report || tsv || hidden_count;
+        int unexpected_arguments=*file || optind!=argc || (action=='D' && password_fd>=0);
+        if (unexpected_options || unexpected_arguments)
+        { fprintf(stderr, "An encryption command takes a mount directory and an optional passphrase descriptor for a new passphrase.\n"); return 1; }
+        return encryption_command(action, conversion_mount, password_fd);
+    }
     if (!*file && optind < argc) file=argv[optind++];
     if ((tsv && (!snapshots || json)) || (hidden_count && !tsv))
     { fprintf(stderr, "--tsv requires --snapshots without --json; --hide requires --tsv.\n"); return 1; }
@@ -539,20 +708,32 @@ int main(int argc, char **argv)
             fprintf(stderr, "Usage: %s -f storage_file --info|--snapshots [--json|--tsv] (without mount options)\n", argv[0]);
             return 1;
         }
-        char *report=NULL;
-        int result;
-        if (info)
+        char password[PASSWORD_MAX+1], *report=NULL;
+        const char *secret=NULL;
+        int result=0;
+        if (password_fd>=0)
         {
-            struct storage_info saved;
-            result=storage_inspect(file, &saved);
-            if (!result) result=storage_info_report(&saved, json, &report);
+            result=read_password(password_fd, NULL, password);
+            secret=password;
         }
-        else
+        while (!result)
         {
-            enum snapshot_format format=json ? SNAPSHOT_JSON : SNAPSHOT_TEXT;
-            if (tsv) format=SNAPSHOT_TSV;
-            result=storage_snapshot_inspect(file, format, hidden, hidden_count, &report);
+            if (info)
+            {
+                struct storage_info saved;
+                result=storage_inspect_password(file, &saved, secret);
+                if (!result) result=storage_info_report(&saved, json, &report);
+            }
+            else
+            {
+                enum snapshot_format format=tsv ? SNAPSHOT_TSV : (json ? SNAPSHOT_JSON : SNAPSHOT_TEXT);
+                result=storage_snapshot_inspect_password(file, format, hidden, hidden_count, &report, secret);
+            }
+            if (result!=-ENOKEY || secret) break;
+            result=read_password(-1, "Passphrase: ", password);
+            secret=password;
         }
+        sodium_memzero(password, sizeof(password));
         free(hidden);
         if (result < 0)
         {
@@ -578,7 +759,22 @@ int main(int argc, char **argv)
     int length=snprintf(virtual_path, sizeof(virtual_path), "%s%s", name, disk_path);
     free(name);
     if (length >= (int)sizeof(virtual_path)) { close(virtual_directory); fprintf(stderr, "Mount directory is too long.\n"); return 1; }
-    error=storage_open(&disk, file, size, increase, split, restore, protected_ids, protected_count, automatic, automatic_limit);
+    char password[PASSWORD_MAX+1];
+    const char *secret=NULL;
+    if (password_fd>=0)
+    {
+        error=read_password(password_fd, NULL, password);
+        secret=password;
+    }
+    while (!error)
+    {
+        error=storage_open_password(&disk, file, size, increase, split, restore, protected_ids, protected_count,
+                                    automatic, automatic_limit, secret);
+        if (error!=-ENOKEY || secret) break;
+        error=read_password(-1, "Passphrase: ", password);
+        secret=password;
+    }
+    sodium_memzero(password, sizeof(password));
     free(protected_ids);
     if (error)
     {
@@ -591,6 +787,14 @@ int main(int argc, char **argv)
     argv[0][0]='@';
     char *fuse_args[]={argv[0], (char *)mount, "-o", "max_read=1048576", debug ? "-d" : NULL, NULL};
     int result=fuse_main(debug ? 5 : 4, fuse_args, &operations, NULL);
+    if (conversion_started)
+    {
+        pthread_mutex_lock(&conversion_mutex);
+        conversion_stop=1;
+        pthread_cond_signal(&conversion_wake);
+        pthread_mutex_unlock(&conversion_mutex);
+        pthread_join(conversion_worker, NULL);
+    }
     // Signal and loop-error exits also destroy FUSE, but must not commit the session.
     if (!result)
     {

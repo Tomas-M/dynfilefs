@@ -24,8 +24,10 @@ int __real_close(int);
 // Stop before and after backing operations; the parent copies persisted bytes without flushing.
 static void checkpoint(void)
 {
-    if (!armed || ++event!=cut) return;
-    printf("CUT %d\n",event); fflush(stdout); raise(SIGSTOP);
+    if (!armed) return;
+    int current=__atomic_add_fetch(&event, 1, __ATOMIC_RELAXED);
+    if (current!=cut) return;
+    printf("CUT %d\n",current); fflush(stdout); raise(SIGSTOP);
 }
 
 // Split writes at sector boundaries to expose torn intent and canonical records too.
@@ -120,7 +122,56 @@ static void verify(struct storage *store, int directory, const char *operation, 
         for (int i=0;i<8192;i++) assert(bytes[i]==(i<4096 ? 'A' : 'D'));
         storage_snapshot_close(store,view);
     }
-    if (acknowledged && (!strcmp(operation,"checkpoint") || !strcmp(operation,"finish"))) assert(current=='E');
+    if (acknowledged && (!strcmp(operation,"checkpoint") || !strcmp(operation,"finish") || !strcmp(operation,"crypt-write"))) assert(current=='E');
+}
+
+static const char previous_password[]="power loss test passphrase";
+static const char next_password[]="new power loss test passphrase";
+
+// Drive all remaining conversion work in setup or in a fault-injected finalization.
+static void finish_conversion(struct storage *store)
+{
+    int step;
+    do { step=storage_convert_encryption(store); assert(step>=0); } while (step);
+}
+
+// Arm before activation, an in-place batch, an encrypted write or a final publication.
+static void fault_crypto(struct storage *store, const char *operation, unsigned char *bytes)
+{
+    int starting=!strcmp(operation,"crypt-enable");
+    if (starting) armed=1;
+    int result=storage_encrypt(store,previous_password);
+    if (result)
+    {
+        struct storage_info info={0};
+        storage_get_info(store,&info);
+        fprintf(stderr,"Encryption activation failed: %s (%d), mode %d\n",strerror(-result),result,info.encryption);
+    }
+    assert(!result);
+    if (starting) return;
+    if (!strcmp(operation,"crypt-encrypt-batch"))
+    {
+        armed=1; assert(storage_convert_encryption(store)==1); return;
+    }
+    if (!strcmp(operation,"crypt-encrypt-finish"))
+    {
+        assert(storage_convert_encryption(store)==1);
+        armed=1; finish_conversion(store); return;
+    }
+    finish_conversion(store);
+    if (!strcmp(operation,"crypt-decrypt-batch") || !strcmp(operation,"crypt-decrypt-finish")) assert(!storage_decrypt(store));
+    if (!strcmp(operation,"crypt-decrypt-finish")) assert(storage_convert_encryption(store)==1);
+    armed=1;
+    if (!strcmp(operation,"crypt-decrypt-batch")) assert(storage_convert_encryption(store)==1);
+    else if (!strcmp(operation,"crypt-decrypt-finish")) finish_conversion(store);
+    else if (!strcmp(operation,"crypt-password")) assert(!storage_change_password(store,next_password));
+    else
+    {
+        assert(!strcmp(operation,"crypt-write"));
+        memset(bytes,'E',4096);
+        assert(storage_write(store,bytes,4096,4096)==4096);
+        assert(!storage_sync(store));
+    }
 }
 
 // An independently encoded released format-500 fixture keeps one sparse legacy data block.
@@ -152,10 +203,19 @@ int main(int argc, char **argv)
         }
         printf("ACK %d\n",event); fflush(stdout); raise(SIGSTOP); _exit(0);
     }
-    assert(!storage_open(&store,argv[2],16000ULL*1024*1024,0,1024ULL*1024*1024,NULL,NULL,0, 1, 10));
+    int crypto=argc==5 && !strncmp(argv[3],"crypt-",6);
+    int prepare_crypto=!strcmp(argv[1],"prepare-crypto");
+    const char *password=crypto ? previous_password : NULL;
+    if (crypto && !strcmp(argv[3],"crypt-password")) password=next_password;
+    uint64_t size=(crypto || prepare_crypto ? 8ULL : 16000ULL)*1024*1024;
+    int opened=storage_open_password(&store,argv[2],size,0,1024ULL*1024*1024,NULL,NULL,0,1,10,password);
+    if (opened==-EACCES && crypto && !strcmp(argv[3],"crypt-password") && !atoi(argv[4]))
+        opened=storage_open_password(&store,argv[2],0,0,0,NULL,NULL,0,1,10,previous_password);
+    if (opened) fprintf(stderr,"Open failed: %s (%d)\n",strerror(-opened),opened);
+    assert(!opened);
     int directory=-1; char *prefix=NULL; assert(!storage_path(argv[2],&directory,&prefix)); free(prefix);
     unsigned char bytes[8192]; memset(bytes,'A',4096); memset(bytes+4096,'B',4096);
-    if (!strcmp(argv[1],"prepare"))
+    if (prepare_crypto || !strcmp(argv[1],"prepare"))
     {
         assert(!durable_write(directory,".persistence","policy.txt","abcdefghijklmnopqrstuvwxyz\n",27,'\n',-1,NULL));
         assert(!durable_write(directory,".persistence","resume.txt",NULL,0,'\n',2100000000,NULL));
@@ -169,22 +229,38 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1],"verify"))
     {
         verify(store,directory,argv[3],atoi(argv[4]));
+        if (crypto && !strcmp(argv[3],"crypt-decrypt-finish") && atoi(argv[4]))
+        {
+            struct storage_info info;
+            assert(!storage_get_info(store,&info) && info.encryption==STORAGE_PLAIN);
+        }
+        if (crypto && strstr(argv[3],"-batch") && atoi(argv[4]))
+        {
+            struct storage_info info;
+            assert(!storage_get_info(store,&info) && info.encryption_percent>0);
+        }
+        if (crypto) finish_conversion(store);
         assert(!storage_finish(store)); storage_close(store); return 0;
     }
     cut=atoi(argv[4]);
     memset(bytes,'D',4096); assert(storage_write(store,bytes,4096,4096)==4096); assert(!storage_sync(store));
-    uint64_t id=point(store,"Rename me"); armed=1;
-    if (!strcmp(argv[3],"create")) assert(!storage_snapshot_create(store,"New point"));
-    else if (!strcmp(argv[3],"rename")) assert(!storage_snapshot_rename(store,id,"Renamed"));
-    else if (!strcmp(argv[3],"delete")) assert(!storage_snapshot_delete(store,"Delete me"));
-    else if (!strcmp(argv[3],"policy-write")) assert(!durable_write(directory,".persistence","policy.txt","new\n",4,'\n',-1,NULL));
-    else if (!strcmp(argv[3],"policy-clear")) assert(!durable_remove(directory,".persistence","policy.txt"));
-    else if (!strcmp(argv[3],"policy-mark")) assert(!durable_write(directory,".persistence","resume.txt",NULL,0,'\n',2100000100,NULL));
+    uint64_t id=point(store,"Rename me");
+    if (crypto) fault_crypto(store,argv[3],bytes);
     else
     {
-        memset(bytes,'E',4096); assert(storage_write(store,bytes,4096,4096)==4096);
-        if (!strcmp(argv[3],"checkpoint")) assert(!storage_sync(store));
-        else { assert(!strcmp(argv[3],"finish")); assert(!storage_finish(store)); }
+        armed=1;
+        if (!strcmp(argv[3],"create")) assert(!storage_snapshot_create(store,"New point"));
+        else if (!strcmp(argv[3],"rename")) assert(!storage_snapshot_rename(store,id,"Renamed"));
+        else if (!strcmp(argv[3],"delete")) assert(!storage_snapshot_delete(store,"Delete me"));
+        else if (!strcmp(argv[3],"policy-write")) assert(!durable_write(directory,".persistence","policy.txt","new\n",4,'\n',-1,NULL));
+        else if (!strcmp(argv[3],"policy-clear")) assert(!durable_remove(directory,".persistence","policy.txt"));
+        else if (!strcmp(argv[3],"policy-mark")) assert(!durable_write(directory,".persistence","resume.txt",NULL,0,'\n',2100000100,NULL));
+        else
+        {
+            memset(bytes,'E',4096); assert(storage_write(store,bytes,4096,4096)==4096);
+            if (!strcmp(argv[3],"checkpoint")) assert(!storage_sync(store));
+            else { assert(!strcmp(argv[3],"finish")); assert(!storage_finish(store)); }
+        }
     }
     printf("ACK %d\n",event); fflush(stdout); raise(SIGSTOP);
     _exit(0);

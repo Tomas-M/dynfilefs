@@ -6,6 +6,7 @@ AM_INIT_AUTOMAKE([-Wall foreign subdir-objects])
 AC_PROG_CC
 AM_PROG_CC_C_O
 PKG_CHECK_MODULES([libfuse], [fuse3 >= 3.8])
+PKG_CHECK_MODULES([libsodium], [libsodium >= 1.0.18])
 
 regular_CPPFLAGS="-D_FORTIFY_SOURCE=2 -D_LARGEFILE_SOURCE=1 -D_LARGE_FILES \
 	-D_FILE_OFFSET_BITS=64 -D_REENTRANT";

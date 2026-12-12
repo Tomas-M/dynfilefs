@@ -19,16 +19,28 @@
 struct storage;
 struct storage_snapshot;
 enum snapshot_format { SNAPSHOT_TEXT, SNAPSHOT_JSON, SNAPSHOT_TSV };
+enum storage_encryption { STORAGE_PLAIN, STORAGE_ENCRYPTING, STORAGE_ENCRYPTED, STORAGE_DECRYPTING };
 
 struct storage_info
 {
     uint64_t version, size, split, reusable, parent;
     int automatic_snapshots, matches_parent;
+    enum storage_encryption encryption;
+    unsigned encryption_percent;
+    int conversion_error;
 };
 
 int storage_inspect(const char *path, struct storage_info *info);
 int storage_snapshot_inspect(const char *path, enum snapshot_format format, const char *const *hidden, size_t hidden_count, char **result);
+int storage_inspect_password(const char *path, struct storage_info *info, const char *password);
+int storage_snapshot_inspect_password(const char *path, enum snapshot_format format, const char *const *hidden, size_t hidden_count, char **result, const char *password);
 int storage_open(struct storage **result, const char *path, uint64_t size, uint64_t increase, uint64_t split, const char *restore, const uint64_t *protect, size_t protected_count, int automatic_snapshots, size_t automatic_limit);
+int storage_open_password(struct storage **result, const char *path, uint64_t size, uint64_t increase, uint64_t split, const char *restore, const uint64_t *protect, size_t protected_count, int automatic_snapshots, size_t automatic_limit, const char *password);
+int storage_encrypt(struct storage *storage, const char *password);
+int storage_decrypt(struct storage *storage);
+int storage_change_password(struct storage *storage, const char *password);
+// Process one batch. A positive result requests another batch.
+int storage_convert_encryption(struct storage *storage);
 void storage_close(struct storage *storage);
 uint64_t storage_size(struct storage *storage);
 int storage_read(struct storage *storage, void *buffer, size_t size, off_t offset);

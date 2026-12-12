@@ -6,7 +6,7 @@ if [ "$(uname -s)" != Linux ]; then
     echo "Run this script on Linux (or inside WSL)." >&2
     exit 1
 fi
-for tool in make curl tar gzip xz sha256sum meson ninja pkg-config; do
+for tool in make curl tar gzip bzip2 xz sha256sum meson ninja pkg-config; do
     command -v "$tool" >/dev/null || { echo "Missing build tool: $tool" >&2; exit 1; }
 done
 
@@ -19,6 +19,7 @@ case "$pack" in 0|1) ;; *) echo "PACK must be 0 or 1." >&2; exit 1;; esac
 
 musl_version=1.2.6
 fuse_version=3.18.3
+sodium_version=1.0.22
 upx_version=5.2.1
 # UPX runs on the host; the compiler and target executable are always 32-bit x86.
 case "$(uname -m)" in
@@ -60,12 +61,15 @@ download "https://musl.libc.org/releases/musl-$musl_version.tar.gz" \
     d585fd3b613c66151fc3249e8ed44f77020cb5e6c1e635a616d3f9f82460512a
 download "https://github.com/libfuse/libfuse/releases/download/fuse-$fuse_version/fuse-$fuse_version.tar.gz" \
     bcd19582c5e30f7fe45dd86a5540e998590aa01903afc7ebcbeea6c8ac5421ee
+download "https://download.libsodium.org/libsodium/releases/libsodium-$sodium_version.tar.bz2" \
+    51b93737bf62e8549b0e94dce0fba92169e31c8ecc160883460a9bdaa6d2c298
 if [ "$pack" = 1 ]; then
     download "https://github.com/upx/upx/releases/download/v$upx_version/upx-$upx_version-${upx_arch}_linux.tar.xz" "$upx_hash"
 fi
 
 prefix="$build_dir/local"
-export CFLAGS='-m32 -march=i686 -fno-pie -Os -g0 -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables'
+target_flags='-m32 -march=i686 -fno-pie -g0 -ffunction-sections -fdata-sections -fno-unwind-tables -fno-asynchronous-unwind-tables'
+export CFLAGS="$target_flags -Os"
 export LDFLAGS='-m32 -static -no-pie -Wl,--gc-sections -Wl,--build-id=none'
 echo "Building 32-bit x86 musl $musl_version..."
 (
@@ -77,6 +81,14 @@ echo "Building 32-bit x86 musl $musl_version..."
 ) >build.log 2>&1
 
 export CC="$prefix/bin/musl-gcc"
+echo "Building static libsodium $sodium_version..."
+(
+    cd "libsodium-$sodium_version"
+    CFLAGS="$target_flags -O3" ./configure --prefix="$prefix" --disable-shared --enable-static
+    make -j "$jobs"
+    make install
+) >>build.log 2>&1
+
 echo "Building static libfuse $fuse_version..."
 (
     # Keep the runtime fusermount path independent of our temporary prefix.
@@ -88,9 +100,10 @@ echo "Building static libfuse $fuse_version..."
 ) >>build.log 2>&1
 
 echo "Linking 32-bit x86 DynFileFS..."
-"$CC" $CFLAGS -std=gnu99 -D_FILE_OFFSET_BITS=64 -D_REENTRANT \
-    -I"$prefix/include/fuse3" "$project_dir/dynfilefs.c" "$project_dir/storage.c" \
+"$CC" $CFLAGS -std=gnu99 -D_FILE_OFFSET_BITS=64 -D_REENTRANT -DSODIUM_STATIC \
+    -I"$prefix/include" -I"$prefix/include/fuse3" "$project_dir/dynfilefs.c" "$project_dir/storage.c" \
     "$project_dir/durable.c" "$project_dir/format.c" "$project_dir/bitmap.c" "$project_dir/journal.c" "$project_dir/migration.c" "$project_dir/info.c" "$project_dir/freeze.c" "$project_dir/report.c" "$prefix/lib/libfuse3.a" \
+    "$project_dir/crypt.c" "$prefix/lib/libsodium.a" \
     $LDFLAGS -pthread -lrt -ldl -o dynfilefs >>build.log 2>&1
 strip --strip-all dynfilefs
 

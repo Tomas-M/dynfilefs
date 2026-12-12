@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "storage.h"
 #include "format.h"
+#include "crypt.h"
 #include "durable.h"
 #include "bitmap.h"
 #include "journal.h"
@@ -62,7 +63,10 @@ struct storage
     struct part parts[MAX_PARTS];
     struct block_map map;
     struct storage_snapshot *snapshots;
-    pthread_mutex_t allocation, stripes[LOCK_COUNT], gate, reporting;
+    struct storage_snapshot *conversion_snapshot;
+    struct store_crypt *crypt;
+    int conversion_error;
+    pthread_mutex_t allocation, stripes[LOCK_COUNT], gate, reporting, conversion;
     pthread_cond_t wake;
     size_t readers, waiting;
     int writer;
@@ -113,15 +117,23 @@ static off_t physical_offset(struct storage *storage, uint64_t ref)
 // Mark a file before issuing I/O so failed or partial writes are synchronized too.
 static int write_physical(struct storage *storage, uint64_t ref, const void *buffer, size_t size, size_t offset)
 {
-    struct part *part=&storage->parts[(ref-1)/storage->capacity];
+    size_t index=(ref-1)/storage->capacity;
+    struct part *part=&storage->parts[index];
     __atomic_store_n(&part->dirty, 1, __ATOMIC_RELAXED);
+    if (storage->crypt)
+    {
+        if (offset || size%DYN_BLOCK_SIZE) return -EINVAL;
+        return crypt_write(storage->crypt, part->fd, index, (ref-1)%storage->capacity, buffer, size/DYN_BLOCK_SIZE);
+    }
     return write_at(part->fd, buffer, size, physical_offset(storage, ref)+offset);
 }
 
 // Legacy partial last blocks retain their implicit zero-filled tail.
 static int read_physical(struct storage *storage, uint64_t ref, void *buffer, size_t size, size_t offset)
 {
-    int fd=storage->parts[(ref-1)/storage->capacity].fd;
+    size_t index=(ref-1)/storage->capacity;
+    int fd=storage->parts[index].fd;
+    if (storage->crypt) return crypt_read(storage->crypt, fd, index, (ref-1)%storage->capacity, buffer, size, offset);
     off_t position=physical_offset(storage, ref)+offset;
     while (size)
     {
@@ -215,7 +227,7 @@ static int open_snapshots(struct storage *storage, int create)
 static int load_snapshot(struct storage *storage, uint64_t id, struct snapshot *snapshot)
 {
     char suffix[64]; snprintf(suffix, sizeof(suffix), ".snapshots/%016" PRIx64 ".snap", id);
-    int result=snapshot_read_at(storage->directory_fd, storage->path, suffix, snapshot);
+    int result=snapshot_read_crypt(storage->directory_fd, storage->path, suffix, storage->crypt, snapshot);
     if (!result && (snapshot->id!=id || snapshot->part_size!=storage->part_size)) result=-EIO;
     return result;
 }
@@ -224,7 +236,10 @@ static int load_snapshot(struct storage *storage, uint64_t id, struct snapshot *
 static int write_snapshot(struct storage *storage, const struct snapshot *snapshot, int *published)
 {
     char suffix[64]; snprintf(suffix, sizeof(suffix), ".snapshots/%016" PRIx64 ".snap", snapshot->id);
-    return snapshot_replace(storage->directory_fd, storage->path, suffix, snapshot, published);
+    int error=crypt_error(storage->crypt);
+    if (error) return error;
+    const struct store_crypt *crypt=crypt_mode(storage->crypt)==STORAGE_DECRYPTING ? NULL : storage->crypt;
+    return snapshot_replace_crypt(storage->directory_fd, storage->path, suffix, snapshot, crypt, storage->crypt ? 0 : -1, published);
 }
 
 // Load catalog metadata and aggregate pins, keeping unopened roots out of resident memory.
@@ -236,7 +251,7 @@ static int discover_snapshots(struct storage *storage)
     // Commit observed deletions before their old data can be reused after a restart.
     if (fsync(storage->snapshots_fd)) return -errno;
     uint64_t *ids=NULL; size_t count=0;
-    result=snapshot_ids(storage->directory_fd, storage->path, &ids, &count);
+    result=snapshot_ids_crypt(storage->directory_fd, storage->path, storage->crypt, &ids, &count);
     for (size_t i=0; !result && i<count; i++)
     {
         uint64_t id=ids[i];
@@ -411,14 +426,35 @@ static void touch_leaf(struct leaf_cache *cache, struct leaf_page *page)
     cache->first=page;
 }
 
-// Spill only the private working leaf; publication still waits for storage_sync().
+// Initialize or spill a private index page with the same tag rules as its data.
+static int write_leaf(struct storage *storage, struct leaf_page *page, uint64_t ref)
+{
+    uint64_t entries[512];
+    for (size_t i=0; i < 512; i++) entries[i]=htole64(page->entries[i]);
+    return write_physical(storage, ref, entries, sizeof(entries), 0);
+}
+
+// An index page dirtied before the converter pinned it must spill to a new slot.
 static int spill_leaf(struct storage *storage, struct leaf_page *page)
 {
     if (!page->dirty) return 0;
-    uint64_t entries[512];
-    for (size_t i=0; i < 512; i++) entries[i]=htole64(page->entries[i]);
-    int result=write_physical(storage, storage->root[page->index], entries, sizeof(entries), 0);
-    if (!result) page->dirty=0;
+    uint64_t old=storage->root[page->index], ref=old;
+    int result=0;
+    if (storage->crypt)
+    {
+        pthread_mutex_lock(&storage->allocation);
+        int held=map_held(&storage->map, old-1);
+        pthread_mutex_unlock(&storage->allocation);
+        size_t count;
+        if (held) result=allocate_blocks(storage, 1, &ref, &count);
+    }
+    if (!result) result=write_leaf(storage, page, ref);
+    if (!result)
+    {
+        if (old!=ref) { storage->root[page->index]=ref; release_blocks(storage, old, 1); }
+        page->dirty=0;
+    }
+    else if (old!=ref) release_blocks(storage, ref, 1);
     return result;
 }
 
@@ -434,7 +470,8 @@ static int load_leaf(struct storage *storage, size_t index, int create)
     int result=0;
     if (ref)
     {
-        result=read_at(storage->parts[(ref-1)/storage->capacity].fd, entries, sizeof(entries), physical_offset(storage, ref));
+        if (storage->crypt) result=read_physical(storage, ref, entries, sizeof(entries), 0);
+        else result=read_at(storage->parts[(ref-1)/storage->capacity].fd, entries, sizeof(entries), physical_offset(storage, ref));
         pthread_mutex_lock(&storage->allocation);
         for (size_t i=0; !result && i < 512; i++)
         {
@@ -480,6 +517,13 @@ static int writable_leaf(struct storage *storage, size_t index)
         size_t count;
         result=allocate_blocks(storage, 1, &ref, &count);
         if (result) return result;
+        // A live converter may encounter this slot before the dirty leaf is spilled.
+        enum storage_encryption mode=crypt_mode(storage->crypt);
+        if (mode==STORAGE_ENCRYPTING || mode==STORAGE_DECRYPTING)
+        {
+            result=write_leaf(storage, leaf->page, ref);
+            if (result) { release_blocks(storage, ref, 1); return result; }
+        }
         storage->root[index]=ref;
         release_blocks(storage, old, 1);
     }
@@ -560,7 +604,7 @@ int storage_write(struct storage *storage, const void *buffer, size_t size, off_
         if (result) goto written;
         uint64_t old=storage->leaves[index].page ? storage->leaves[index].page->entries[entry] : 0;
         if (!old && !memcmp(buffer, zero, length)) goto written;
-        int copy=!old || protected_block(storage, old);
+        int copy=storage->crypt || !old || protected_block(storage, old);
         if (copy)
         {
             result=writable_leaf(storage, index);
@@ -578,7 +622,7 @@ int storage_write(struct storage *storage, const void *buffer, size_t size, off_
             for (; blocks < maximum; blocks++)
             {
                 uint64_t next=entries[entry+blocks];
-                int next_copy=!next || map_protected(&storage->map, next-1);
+                int next_copy=storage->crypt || !next || map_protected(&storage->map, next-1);
                 if (next_copy!=copy || (!next && !memcmp((const char *)buffer+blocks*4096, zero, 4096))) break;
                 if (!copy && (next!=old+blocks || next > part_end)) break;
             }
@@ -628,6 +672,7 @@ int storage_read_extent(struct storage *storage, off_t offset, size_t size, int 
     if (!size || (uint64_t)offset >= storage->size || size > storage->size-offset) return 0;
     size_t index=offset/(4096*512);
     enter_io(storage);
+    if (storage->crypt) { leave_io(storage); return 0; }
     pthread_mutex_t *lock=&storage->stripes[leaf_stripe(index)];
     pthread_mutex_lock(lock);
     int result=load_leaf(storage, index, 0);
@@ -664,6 +709,8 @@ static void expose_free_blocks(struct storage *storage)
 // Append metadata changes; compact only when the bounded log cannot accept them.
 static int sync_locked(struct storage *storage)
 {
+    int crypt_failure=crypt_error(storage->crypt);
+    if (crypt_failure) return crypt_failure;
     for (size_t i=0; i < storage->dirty_count; i++)
     {
         size_t index=storage->dirty_leaves[i];
@@ -672,8 +719,21 @@ static int sync_locked(struct storage *storage)
         if (result) return result;
     }
     for (size_t i=0; i < storage->part_count; i++)
-        if (storage->parts[i].dirty && fsync(storage->parts[i].fd)) return -errno;
-    if (storage->directory_dirty)
+    {
+        if (!storage->parts[i].dirty) continue;
+        if (storage->crypt)
+        {
+            int result=crypt_sync_part(storage->crypt, i, storage->parts[i].fd);
+            if (result) return result;
+        }
+        else if (fsync(storage->parts[i].fd)) return -errno;
+    }
+    if (storage->crypt)
+    {
+        int result=crypt_sync_directory(storage->crypt, storage->directory_dirty);
+        if (result) return result;
+    }
+    else if (storage->directory_dirty)
     {
         int result=sync_directory(storage->directory_fd, storage->path);
         if (result) return result;
@@ -685,13 +745,14 @@ static int sync_locked(struct storage *storage)
         struct snapshot snapshot={.size=storage->size, .part_size=storage->part_size, .slots=slots,
             .root_count=storage->root_count, .root=storage->root, .bits=storage->map.used,
             .sequence=storage->sequence+1, .parent=storage->parent};
-        int result=storage->force_snapshot ? -E2BIG : journal_append(storage->directory_fd, storage->path, &snapshot,
+        int result=storage->force_snapshot ? -E2BIG : journal_append_crypt(storage->directory_fd, storage->path, &snapshot,
             storage->map.checkpoint, (storage->checkpoint_slots+63)/64, storage->checkpoint_roots,
             storage->dirty_leaves, storage->dirty_count, storage->map.dirty_words, storage->map.dirty_count,
-            &storage->journal_fd, &storage->log_length);
+            &storage->journal_fd, &storage->log_length, storage->crypt);
         if (result==-E2BIG)
         {
-            result=snapshot_replace(storage->directory_fd, storage->path, ".work", &snapshot, NULL);
+            result=snapshot_replace_crypt(storage->directory_fd, storage->path, ".work", &snapshot,
+                storage->crypt, storage->crypt ? 0 : -1, NULL);
             if (!result) result=journal_reset(storage->directory_fd, storage->path, &storage->journal_fd);
             if (!result) storage->log_length=0;
         }
@@ -1063,8 +1124,10 @@ int storage_get_info(struct storage *storage, struct storage_info *info)
     if (same >= 0)
     {
         pthread_mutex_lock(&storage->allocation);
-        *info=(struct storage_info){DYN_FORMAT, storage->size, storage->part_size,
-            map_reusable_bytes(&storage->map), storage->parent, storage->automatic_snapshots, same};
+        *info=(struct storage_info){storage->crypt ? CRYPT_FORMAT : DYN_FORMAT, storage->size, storage->part_size,
+            map_reusable_bytes(&storage->map), storage->parent, storage->automatic_snapshots, same,
+            crypt_mode(storage->crypt), storage->crypt ? crypt_percent(storage->crypt) : 100,
+            __atomic_load_n(&storage->conversion_error, __ATOMIC_RELAXED)};
         pthread_mutex_unlock(&storage->allocation);
     }
     leave_barrier(storage);
@@ -1164,16 +1227,23 @@ int storage_snapshot_read(struct storage *storage, struct storage_snapshot *view
 }
 
 // Publish the current root before discarding the recovery records from which it was built.
+// Seal the current checkpoint under a new representation without changing its lineage.
+static int publish_mapping(struct storage *storage, const struct store_crypt *crypt, int padding, int *published)
+{
+    uint64_t slots=live_end(storage, 0, storage->map.slots, 0);
+    struct snapshot snapshot={.size=storage->size, .part_size=storage->part_size, .slots=slots,
+        .root_count=storage->root_count, .root=storage->root, .bits=storage->map.used,
+        .sequence=storage->sequence, .parent=storage->parent};
+    return snapshot_replace_crypt(storage->directory_fd, storage->path, "", &snapshot, crypt, padding, published);
+}
+
+// Obsolete working checkpoints can be removed once the main mapping is durable.
 static int publish_current(struct storage *storage)
 {
     int result=0;
     if (storage->sequence!=storage->committed_sequence)
     {
-        uint64_t slots=live_end(storage, 0, storage->map.slots, 0);
-        struct snapshot snapshot={.size=storage->size, .part_size=storage->part_size, .slots=slots,
-            .root_count=storage->root_count, .root=storage->root, .bits=storage->map.used,
-            .sequence=storage->sequence, .parent=storage->parent};
-        result=snapshot_publish(storage->directory_fd, storage->path, &snapshot);
+        result=publish_mapping(storage, storage->crypt, storage->crypt ? 0 : -1, NULL);
         if (!result) storage->committed_sequence=storage->sequence;
     }
     if (!result) result=discard_checkpoints(storage);
@@ -1181,15 +1251,209 @@ static int publish_current(struct storage *storage)
     return result;
 }
 
+// Capture the original physical extents. Later writes already use the target representation.
+static int begin_conversion(struct storage *storage, struct store_crypt *crypt, enum storage_encryption mode)
+{
+    uint64_t *parts=storage->part_count ? malloc(storage->part_count*sizeof(*parts)) : NULL;
+    if (storage->part_count && !parts) return -ENOMEM;
+    int result=0;
+    for (size_t i=0; !result && i<storage->part_count; i++)
+    {
+        parts[i]=0;
+        if (storage->parts[i].fd<0) continue;
+        struct stat st;
+        if (fstat(storage->parts[i].fd, &st)) { result=-errno; break; }
+        if (st.st_size<0 || (uint64_t)st.st_size>storage->part_size) { result=-EIO; break; }
+        parts[i]=((uint64_t)st.st_size+DYN_BLOCK_SIZE-1)/DYN_BLOCK_SIZE;
+        result=crypt_prepare_part(crypt, i, parts[i]);
+    }
+    if (!result) result=crypt_begin(crypt, mode, parts, storage->part_count);
+    free(parts);
+    if (!result)
+    {
+        storage->conversion_snapshot=storage->snapshots;
+        __atomic_store_n(&storage->conversion_error, 0, __ATOMIC_RELAXED);
+    }
+    return result;
+}
+
+// Reserve tag space without preventing the live plaintext mount from serving I/O.
+static int prepare_encryption(struct storage *storage, struct store_crypt *crypt, size_t count)
+{
+    for (size_t i=0; i<count; i++)
+    {
+        pthread_mutex_lock(&storage->allocation);
+        int fd=storage->parts[i].fd;
+        uint64_t blocks=storage->parts[i].blocks;
+        pthread_mutex_unlock(&storage->allocation);
+        if (fd<0) continue;
+        int result=crypt_prepare_part(crypt, i, blocks);
+        if (result) return result;
+    }
+    return 0;
+}
+
+// Publish the incompatible main marker before any physical slot can become ciphertext.
+int storage_encrypt(struct storage *storage, const char *password)
+{
+    if (!password || !*password) return -EINVAL;
+    pthread_mutex_lock(&storage->conversion);
+    int result=storage->crypt || storage->finished ? -EBUSY : 0;
+    struct store_crypt *crypt=NULL;
+    if (!result)
+    {
+        enter_io(storage);
+        pthread_mutex_lock(&storage->allocation);
+        size_t parts=storage->part_count;
+        pthread_mutex_unlock(&storage->allocation);
+        leave_io(storage);
+        result=crypt_remove(storage->directory_fd, storage->path, parts);
+        if (!result) result=crypt_create(&crypt, storage->directory_fd, storage->path, password);
+        if (!result) result=prepare_encryption(storage, crypt, parts);
+    }
+    if (result) goto done;
+    enter_barrier(storage);
+    for (size_t i=0; !result && i<storage->map.words; i++)
+        if (storage->map.read_pins[i]) result=-EBUSY;
+    if (!result) result=sync_locked(storage);
+    if (!result) result=publish_current(storage);
+    if (!result) result=begin_conversion(storage, crypt, STORAGE_ENCRYPTING);
+    int published=0;
+    if (!result) result=publish_mapping(storage, crypt, 0, &published);
+    if (!result || published)
+    {
+        storage->crypt=crypt; crypt=NULL;
+        __atomic_store_n(&storage->conversion_error, crypt_stop(storage->crypt, result), __ATOMIC_RELAXED);
+    }
+    leave_barrier(storage);
+done:
+    crypt_close(crypt);
+    pthread_mutex_unlock(&storage->conversion);
+    return result;
+}
+
+// Keep the password wrapper until all plaintext data and metadata are committed.
+int storage_decrypt(struct storage *storage)
+{
+    pthread_mutex_lock(&storage->conversion);
+    enter_barrier(storage);
+    int result=!storage->finished && crypt_mode(storage->crypt)==STORAGE_ENCRYPTED ? sync_locked(storage) : -EBUSY;
+    if (!result) result=begin_conversion(storage, storage->crypt, STORAGE_DECRYPTING);
+    leave_barrier(storage);
+    pthread_mutex_unlock(&storage->conversion);
+    return result;
+}
+
+// Changing the password does not transform any physical slot.
+int storage_change_password(struct storage *storage, const char *password)
+{
+    if (!password || !*password) return -EINVAL;
+    pthread_mutex_lock(&storage->conversion);
+    enum storage_encryption mode=crypt_mode(storage->crypt);
+    int writable=mode==STORAGE_ENCRYPTED || mode==STORAGE_ENCRYPTING;
+    int result=writable && !storage->finished ? crypt_error(storage->crypt) : -EBUSY;
+    if (!result) result=crypt_password(storage->crypt, password);
+    pthread_mutex_unlock(&storage->conversion);
+    return result;
+}
+
+// Reclaimable slots are scrubbed as part of conversion, including deleted history.
+static int convert_part(struct storage *storage, size_t part, uint64_t slot, size_t count)
+{
+    enter_barrier(storage);
+    unsigned char live[CRYPT_BATCH_SLOTS];
+    uint64_t first=part*storage->capacity+slot;
+    if (part>=storage->part_count || storage->parts[part].fd<0 || first+count>storage->map.slots)
+    { leave_barrier(storage); return -EIO; }
+    int fd=storage->parts[part].fd;
+    map_hold(&storage->map, first, count);
+    for (size_t i=0; i<count; i++)
+    {
+        uint64_t index=first+i;
+        live[i]=map_test(storage->map.used, index) || map_test(storage->map.snapshots, index) ||
+            map_test(storage->map.checkpoint, index);
+    }
+    leave_barrier(storage);
+    int result=crypt_convert(storage->crypt, fd, part, slot, count, live);
+    enter_io(storage);
+    pthread_mutex_lock(&storage->allocation);
+    map_unhold(&storage->map);
+    pthread_mutex_unlock(&storage->allocation);
+    leave_io(storage);
+    return result;
+}
+
+// A restart may repeat the metadata pass; each record declares its representation.
+static int convert_metadata(struct storage *storage, enum storage_encryption mode)
+{
+    struct store_crypt *crypt=storage->crypt;
+    if (storage->conversion_snapshot)
+    {
+        struct storage_snapshot *entry=storage->conversion_snapshot;
+        char suffix[64]; snprintf(suffix, sizeof(suffix), ".snapshots/%016" PRIx64 ".snap", entry->id);
+        int result=snapshot_convert_crypt(storage->directory_fd, storage->path, suffix, crypt);
+        if (!result) storage->conversion_snapshot=entry->next;
+        return result ? result : 1;
+    }
+    if (mode==STORAGE_ENCRYPTING)
+    {
+        int result=durable_scrub(storage->directory_fd, storage->path);
+        return result ? result : crypt_complete(crypt);
+    }
+    int result=sync_locked(storage);
+    if (!result) result=publish_current(storage);
+    int published=0;
+    if (!result) result=publish_mapping(storage, NULL, 0, &published);
+    if (result) return published ? crypt_stop(crypt, result) : result;
+    storage->crypt=NULL;
+    return crypt_remove(storage->directory_fd, storage->path, storage->part_count);
+}
+
+// Serialize conversion controls while data bursts and their flushes run outside the I/O barrier.
+int storage_convert_encryption(struct storage *storage)
+{
+    pthread_mutex_lock(&storage->conversion);
+    enum storage_encryption mode=crypt_mode(storage->crypt);
+    int result=crypt_error(storage->crypt);
+    if (!result && !storage->finished && (mode==STORAGE_ENCRYPTING || mode==STORAGE_DECRYPTING))
+    {
+        size_t part; uint64_t slot;
+        size_t count=crypt_next(storage->crypt, &part, &slot);
+        if (count)
+        {
+            result=convert_part(storage, part, slot, count);
+            if (!result) result=1;
+        }
+        else
+        {
+            enter_barrier(storage);
+            struct store_crypt *before=storage->crypt;
+            result=convert_metadata(storage, mode);
+            int retired=!storage->crypt;
+            leave_barrier(storage);
+            // FAT may wait on the final writable closes even after the names are gone.
+            if (retired) crypt_close(before);
+        }
+        __atomic_store_n(&storage->conversion_error, result<0 ? result : 0, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&storage->conversion);
+    return result;
+}
+
 // Flush the stopped session, optionally saving its end state as a history point.
 int storage_finish(struct storage *storage)
 {
+    pthread_mutex_lock(&storage->conversion);
     enter_barrier(storage);
-    if (storage->finished) { leave_barrier(storage); return 0; }
-    int result=storage->automatic_snapshots ? session_snapshot(storage) : sync_locked(storage);
-    if (!result) result=publish_current(storage);
-    if (!result) storage->finished=1;
+    int result=0;
+    if (!storage->finished)
+    {
+        result=storage->automatic_snapshots ? session_snapshot(storage) : sync_locked(storage);
+        if (!result) result=publish_current(storage);
+        if (!result) storage->finished=1;
+    }
     leave_barrier(storage);
+    pthread_mutex_unlock(&storage->conversion);
     return result;
 }
 
@@ -1200,7 +1464,7 @@ uint64_t storage_size(struct storage *storage)
 }
 
 // Recover current state, select an optional saved branch, and preserve the session's starting point.
-int storage_open(struct storage **result, const char *path, uint64_t size, uint64_t increase, uint64_t split, const char *restore, const uint64_t *protect, size_t protected_count, int automatic_snapshots, size_t automatic_limit)
+int storage_open_password(struct storage **result, const char *path, uint64_t size, uint64_t increase, uint64_t split, const char *restore, const uint64_t *protect, size_t protected_count, int automatic_snapshots, size_t automatic_limit, const char *password)
 {
     struct storage *storage=calloc(1, sizeof(*storage));
     if (!storage) return -ENOMEM;
@@ -1211,6 +1475,7 @@ int storage_open(struct storage **result, const char *path, uint64_t size, uint6
     pthread_mutex_init(&storage->allocation, NULL);
     pthread_mutex_init(&storage->gate, NULL);
     pthread_mutex_init(&storage->reporting, NULL);
+    pthread_mutex_init(&storage->conversion, NULL);
     pthread_cond_init(&storage->wake, NULL);
     for (size_t i=0; i < LOCK_COUNT; i++) pthread_mutex_init(&storage->stripes[i], NULL);
     int error=0;
@@ -1219,10 +1484,12 @@ int storage_open(struct storage **result, const char *path, uint64_t size, uint6
     if (error) goto failed;
     storage->lock_fd=lock_storage(storage->directory_fd, storage->path);
     if (storage->lock_fd < 0) { error=storage->lock_fd; goto failed; }
+    int opened=snapshot_open(storage->directory_fd, storage->path, password, &storage->crypt, &snapshot);
+    if (opened && opened!=-ENOENT && opened!=-EPROTONOSUPPORT) { error=opened; goto failed; }
     error=durable_recover(storage->directory_fd, storage->path);
     if (error) goto failed;
     int fd=-1;
-    error=snapshot_read_at(storage->directory_fd, storage->path, "", &snapshot);
+    error=opened;
     if (error!=-ENOENT)
     {
         if (error==-EPROTONOSUPPORT)
@@ -1266,9 +1533,14 @@ int storage_open(struct storage **result, const char *path, uint64_t size, uint6
         if (error) goto failed;
         increase=0;
     }
+    if (storage->crypt)
+    {
+        error=crypt_recover(storage->crypt, snapshot.part_size/4096);
+        if (error) goto failed;
+    }
     storage->committed_sequence=snapshot.sequence;
     struct snapshot saved={0};
-    error=snapshot_read_at(storage->directory_fd, storage->path, ".work", &saved);
+    error=snapshot_read_crypt(storage->directory_fd, storage->path, ".work", storage->crypt, &saved);
     if (error!=-ENOENT)
     {
         if (!error && (saved.id || saved.part_size!=snapshot.part_size)) error=-EIO;
@@ -1282,7 +1554,7 @@ int storage_open(struct storage **result, const char *path, uint64_t size, uint6
     }
     else error=0;
     int replayed=0;
-    error=journal_replay(storage->directory_fd, storage->path, &snapshot, &replayed);
+    error=journal_replay_crypt(storage->directory_fd, storage->path, &snapshot, &replayed, storage->crypt);
     if (error) goto failed;
     storage->part_size=snapshot.part_size;
     storage->capacity=storage->part_size/4096;
@@ -1341,7 +1613,7 @@ int storage_open(struct storage **result, const char *path, uint64_t size, uint6
     // Commit recovery/restore before an automatic point starts a new metadata journal.
     if (storage->sequence!=storage->committed_sequence)
     {
-        error=snapshot_publish(storage->directory_fd, storage->path, &snapshot);
+        error=snapshot_replace_crypt(storage->directory_fd, storage->path, "", &snapshot, storage->crypt, storage->crypt ? 0 : -1, NULL);
         if (error) goto failed;
         storage->committed_sequence=storage->sequence;
     }
@@ -1358,7 +1630,9 @@ int storage_open(struct storage **result, const char *path, uint64_t size, uint6
         if (storage->parts[i].blocks < storage->capacity) storage->tails[storage->tail_count++]=i;
     error=storage->automatic_snapshots ? session_snapshot(storage) : sync_locked(storage);
     if (!error) error=publish_current(storage);
+    if (!error && !storage->crypt) error=crypt_remove(storage->directory_fd, storage->path, storage->part_count);
     if (error) goto failed;
+    storage->conversion_snapshot=storage->snapshots;
     snapshot_free(&snapshot);
     *result=storage;
     return 0;
@@ -1368,10 +1642,18 @@ failed:
     return error;
 }
 
+// Existing callers may open an unprotected store without a password.
+int storage_open(struct storage **result, const char *path, uint64_t size, uint64_t increase, uint64_t split, const char *restore, const uint64_t *protect, size_t protected_count, int automatic_snapshots, size_t automatic_limit)
+{
+    return storage_open_password(result, path, size, increase, split, restore, protect, protected_count,
+                                 automatic_snapshots, automatic_limit, NULL);
+}
+
 // Closing never implicitly commits a failed startup or an interrupted mount.
 void storage_close(struct storage *storage)
 {
     if (!storage) return;
+    crypt_close(storage->crypt);
     if (storage->journal_fd >= 0) close(storage->journal_fd);
     if (storage->snapshots_fd >= 0) close(storage->snapshots_fd);
     while (storage->snapshots)
@@ -1401,6 +1683,7 @@ void storage_close(struct storage *storage)
     pthread_mutex_destroy(&storage->allocation);
     pthread_mutex_destroy(&storage->gate);
     pthread_mutex_destroy(&storage->reporting);
+    pthread_mutex_destroy(&storage->conversion);
     pthread_cond_destroy(&storage->wake);
     for (size_t i=0; i < LOCK_COUNT; i++) pthread_mutex_destroy(&storage->stripes[i]);
     free(storage);

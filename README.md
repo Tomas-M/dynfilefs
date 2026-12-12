@@ -339,9 +339,56 @@ stable snapshot identities and parent links and cannot be opened by older versio
 Version 6.03 keeps the format-600 payload but adds redo recovery and padded canonical
 records. Do not reopen a 6.03-managed store with 6.02 or an older binary.
 
+## Optional encryption
+
+New stores start unencrypted. Mount an existing store with this version of dynfilefs
+before enabling encryption.
+
+```sh
+dynfilefs --encrypt /mnt/changes
+cat /mnt/changes/stats
+dynfilefs --change-password /mnt/changes
+dynfilefs --decrypt /mnt/changes
+```
+
+Activation reserves authentication tables and about 1 MiB for a bounded
+conversion journal. A physical block shared by the current disk and saved states
+is converted once. While a batch reaches disk, requests can still read its
+unchanged contents from memory and write to private blocks through copy-on-write.
+Ordinary encrypted writes buffer data and tags until the normal filesystem
+checkpoint. XChaCha20-Poly1305 authenticates encrypted data and metadata, including
+names in the snapshot catalog. Tags occupy about 1% of the numbered parts.
+Host-level copy-on-write or snapshots can use additional space during conversion.
+
+The `stats` JSON reports `encryption` and `conversionPercent`. During conversion the
+percentage measures work committed toward the requested mode. At 100% the state is
+`encrypted` or `plain`. If a batch fails, `conversionError` contains its errno. After
+an interruption, remount to replay any pending batch and resume. Format 602 requires
+the password from the start of encryption until decryption is fully committed.
+After decryption the store uses format 600 again and opens without a passphrase.
+Changing the password only rewrites the key header.
+A conversion must finish before starting the opposite direction.
+If you created an encrypted store with the experimental format 601, decrypt it
+with that binary first. Format 600 stores open directly with this version.
+
+Mounting, `--info` and `--snapshots` prompt on the terminal for an encrypted store.
+Use `--password-fd FD` for automation. The descriptor supplies one passphrase ending
+in a newline or EOF. The encryption and password-change commands prompt twice when
+run interactively and accept the same descriptor option for a new passphrase.
+Both require a nonempty passphrase. The first key record already wraps the data key
+with a key derived using Argon2id.
+
+Include `.crypt.key`, `.crypt.plan`, `.crypt.redo` and each `.N.tags` companion when
+copying an encrypted or converting store. Before encryption completes, backing files
+can still contain plaintext. In-place conversion covers the active backing files.
+Older copies of those files and remapped flash blocks can retain earlier data.
+A backup of an earlier key header can still unlock data encrypted with the same
+data key if its previous passphrase is known.
+
 ## Build
 
-Requires libfuse 3.8+ development headers, pkg-config and autotools:
+Install libfuse 3.8+ and libsodium 1.0.18+ development headers, pkg-config and autotools
+before building.
 
 ```sh
 ./autogen.sh
@@ -355,7 +402,7 @@ For a static Linux i686 binary at `static/dynfilefs`:
 sh static/build.sh
 ```
 
-The static build requires an x86 Linux host, make, curl, tar, gzip, xz, sha256sum,
+The static build requires an x86 Linux host, make, curl, tar, gzip, bzip2, xz, sha256sum,
 meson, ninja and pkg-config. `JOBS=2` limits parallel builds; `PACK=0` skips UPX.
 
 Run the snapshot integration checks on Linux with FUSE, loop-mount privileges and
@@ -367,6 +414,13 @@ python3 tests/snapshots.py /absolute/path/to/dynfilefs
 
 Use `--skip-loop` to run only the raw-image and catalog checks.
 
+Test live encryption, password changes and conversion recovery with FUSE. Add
+`--fat32` to run on a disposable FAT32 loop volume.
+
+```sh
+python3 tests/encryption.py /absolute/path/to/dynfilefs
+```
+
 Test directory renames and real root transitions with a C compiler, unshare and
 both filesystem toolsets (the test isolates its mounts and processes):
 
@@ -376,4 +430,4 @@ python3 tests/pivot-root.py /absolute/path/to/dynfilefs
 
 [Tests and benchmarks](benchmarks/README.md) · [Stable releases](https://github.com/Tomas-M/dynfilefs/releases)
 
-Development version: 6.05, storage format 600.
+Development version: 6.05, storage formats 600 and 602.

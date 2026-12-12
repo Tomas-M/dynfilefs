@@ -1,0 +1,423 @@
+{
+  "target": "static i686, UPX 5.2.1, libsodium 1.0.22",
+  "cpu": "AMD Ryzen 7 5700, Linux VM, 16 virtual CPUs",
+  "kernel": "6.12.115+deb13.1-amd64",
+  "binary_sha256": {
+    "current": "3088ec00569cb30b6974a4f52db6cf069e1eb764e163326e5098868a85907af8",
+    "previous": "890c8e005a6daa70c40eb410c7b0c263c37822f5bd1ee612a71d18e952b78dd0"
+  },
+  "method": "One stream of direct FUSE writes per mount. Sequences include a final fsync. Mounts share the same backing filesystem. Random 4 KiB samples interleave the mounts. Each latency is the median of the per-trial 95th percentiles.",
+  "fat32": "Fresh, preallocated 768 MiB loop image on ext4 with noatime. The flush case also sets the FAT flush mount option.",
+  "crypto_microbenchmark_4KiB": {
+    "previous": {
+      "compiler_optimization": "-Os",
+      "encrypt_and_tag_us": [
+        9.342,
+        9.341,
+        9.328
+      ],
+      "per_block_rng_us": [
+        0.37,
+        0.367,
+        0.366
+      ],
+      "batched_rng_us": [
+        0.129,
+        0.13,
+        0.129
+      ]
+    },
+    "encrypted": {
+      "compiler_optimization": "-O3",
+      "encrypt_and_tag_us": [
+        7.851,
+        7.846,
+        7.838
+      ],
+      "per_block_rng_us": [
+        0.368,
+        0.366,
+        0.365
+      ],
+      "batched_rng_us": [
+        0.128,
+        0.129,
+        0.129
+      ]
+    }
+  },
+  "writes": {
+    "tmpfs": {
+      "sequential_MiB": 128,
+      "random_samples_per_trial_and_policy": 128,
+      "medians": {
+        "plain": {
+          "seq_mib_s": 1447.705916006116,
+          "seq_write_ms": 88.123849,
+          "seq_fsync_ms": 0.310162,
+          "write4k_p95_ms": 0.05288,
+          "sync4k_p95_ms": 0.111915
+        },
+        "encrypted": {
+          "seq_mib_s": 486.4025871753612,
+          "seq_write_ms": 261.935826,
+          "seq_fsync_ms": 1.220669,
+          "write4k_p95_ms": 0.066815,
+          "sync4k_p95_ms": 0.182422
+        },
+        "previous": {
+          "seq_mib_s": 269.6738764707908,
+          "seq_write_ms": 473.274741,
+          "seq_fsync_ms": 1.198026,
+          "write4k_p95_ms": 0.086442,
+          "sync4k_p95_ms": 0.191244
+        }
+      },
+      "trials": [
+        {
+          "plain": {
+            "seq_mib_s": 1321.8259844593333,
+            "seq_write_ms": 96.517415,
+            "seq_fsync_ms": 0.318327,
+            "write4k_p95_ms": 0.055424,
+            "sync4k_p95_ms": 0.118718
+          },
+          "encrypted": {
+            "seq_mib_s": 466.0067753453203,
+            "seq_write_ms": 273.410274,
+            "seq_fsync_ms": 1.263844,
+            "write4k_p95_ms": 0.06957,
+            "sync4k_p95_ms": 0.230452
+          },
+          "previous": {
+            "seq_mib_s": 269.6738764707908,
+            "seq_write_ms": 473.274741,
+            "seq_fsync_ms": 1.372643,
+            "write4k_p95_ms": 0.092924,
+            "sync4k_p95_ms": 0.189035
+          }
+        },
+        {
+          "plain": {
+            "seq_mib_s": 1447.705916006116,
+            "seq_write_ms": 88.123849,
+            "seq_fsync_ms": 0.291898,
+            "write4k_p95_ms": 0.05288,
+            "sync4k_p95_ms": 0.097683
+          },
+          "encrypted": {
+            "seq_mib_s": 487.2429591641371,
+            "seq_write_ms": 261.611695,
+            "seq_fsync_ms": 1.090921,
+            "write4k_p95_ms": 0.064867,
+            "sync4k_p95_ms": 0.182016
+          },
+          "previous": {
+            "seq_mib_s": 269.890617486518,
+            "seq_write_ms": 473.068183,
+            "seq_fsync_ms": 1.198026,
+            "write4k_p95_ms": 0.086442,
+            "sync4k_p95_ms": 0.191244
+          }
+        },
+        {
+          "plain": {
+            "seq_mib_s": 1465.706879052479,
+            "seq_write_ms": 87.019714,
+            "seq_fsync_ms": 0.310162,
+            "write4k_p95_ms": 0.050921,
+            "sync4k_p95_ms": 0.111915
+          },
+          "encrypted": {
+            "seq_mib_s": 486.4025871753612,
+            "seq_write_ms": 261.935826,
+            "seq_fsync_ms": 1.220669,
+            "write4k_p95_ms": 0.066815,
+            "sync4k_p95_ms": 0.182422
+          },
+          "previous": {
+            "seq_mib_s": 266.3073448239793,
+            "seq_write_ms": 479.485193,
+            "seq_fsync_ms": 1.162459,
+            "write4k_p95_ms": 0.083817,
+            "sync4k_p95_ms": 0.194685
+          }
+        }
+      ]
+    },
+    "fat32": {
+      "sequential_MiB": 128,
+      "random_samples_per_trial_and_policy": 128,
+      "medians": {
+        "plain": {
+          "seq_mib_s": 214.05394312664654,
+          "seq_write_ms": 206.224354,
+          "seq_fsync_ms": 386.73118150000005,
+          "write4k_p95_ms": 0.0832665,
+          "sync4k_p95_ms": 3.1297379999999997
+        },
+        "encrypted": {
+          "seq_mib_s": 153.35762372925842,
+          "seq_write_ms": 403.787535,
+          "seq_fsync_ms": 438.48404000000005,
+          "write4k_p95_ms": 0.0957095,
+          "sync4k_p95_ms": 4.3693565
+        },
+        "previous": {
+          "seq_mib_s": 125.7880321014859,
+          "seq_write_ms": 595.735853,
+          "seq_fsync_ms": 418.9579495,
+          "write4k_p95_ms": 0.11809700000000001,
+          "sync4k_p95_ms": 4.5857575
+        }
+      },
+      "trials": [
+        {
+          "plain": {
+            "seq_mib_s": 160.81439182066242,
+            "seq_write_ms": 206.296612,
+            "seq_fsync_ms": 589.65205,
+            "write4k_p95_ms": 0.085721,
+            "sync4k_p95_ms": 3.309094
+          },
+          "encrypted": {
+            "seq_mib_s": 107.12429639391691,
+            "seq_write_ms": 457.880142,
+            "seq_fsync_ms": 736.993517,
+            "write4k_p95_ms": 0.11697,
+            "sync4k_p95_ms": 4.882023
+          },
+          "previous": {
+            "seq_mib_s": 107.08520660880468,
+            "seq_write_ms": 592.906299,
+            "seq_fsync_ms": 602.40353,
+            "write4k_p95_ms": 0.113694,
+            "sync4k_p95_ms": 4.861174
+          }
+        },
+        {
+          "plain": {
+            "seq_mib_s": 163.5119655910325,
+            "seq_write_ms": 211.883415,
+            "seq_fsync_ms": 570.933913,
+            "write4k_p95_ms": 0.079309,
+            "sync4k_p95_ms": 2.744736
+          },
+          "encrypted": {
+            "seq_mib_s": 105.5653224830172,
+            "seq_write_ms": 414.099325,
+            "seq_fsync_ms": 798.420061,
+            "write4k_p95_ms": 0.098575,
+            "sync4k_p95_ms": 3.79198
+          },
+          "previous": {
+            "seq_mib_s": 98.01962227250255,
+            "seq_write_ms": 605.653076,
+            "seq_fsync_ms": 700.207904,
+            "write4k_p95_ms": 0.13319,
+            "sync4k_p95_ms": 4.605835
+          }
+        },
+        {
+          "plain": {
+            "seq_mib_s": 223.8598550002355,
+            "seq_write_ms": 199.501452,
+            "seq_fsync_ms": 372.284856,
+            "write4k_p95_ms": 0.099327,
+            "sync4k_p95_ms": 2.950382
+          },
+          "encrypted": {
+            "seq_mib_s": 147.69051592232933,
+            "seq_write_ms": 394.665528,
+            "seq_fsync_ms": 472.011653,
+            "write4k_p95_ms": 0.102562,
+            "sync4k_p95_ms": 4.440395
+          },
+          "previous": {
+            "seq_mib_s": 128.43928019131425,
+            "seq_write_ms": 602.044297,
+            "seq_fsync_ms": 394.535564,
+            "write4k_p95_ms": 0.137438,
+            "sync4k_p95_ms": 4.321181
+          }
+        },
+        {
+          "plain": {
+            "seq_mib_s": 213.6066915126405,
+            "seq_write_ms": 226.211776,
+            "seq_fsync_ms": 373.020388,
+            "write4k_p95_ms": 0.092483,
+            "sync4k_p95_ms": 2.924914
+          },
+          "encrypted": {
+            "seq_mib_s": 159.02473153618755,
+            "seq_write_ms": 399.949821,
+            "seq_fsync_ms": 404.956427,
+            "write4k_p95_ms": 0.079509,
+            "sync4k_p95_ms": 4.298318
+          },
+          "previous": {
+            "seq_mib_s": 123.13678401165753,
+            "seq_write_ms": 598.565407,
+            "seq_fsync_ms": 440.929014,
+            "write4k_p95_ms": 0.104797,
+            "sync4k_p95_ms": 4.56568
+          }
+        },
+        {
+          "plain": {
+            "seq_mib_s": 214.50119474065258,
+            "seq_write_ms": 196.291298,
+            "seq_fsync_ms": 400.441975,
+            "write4k_p95_ms": 0.07453,
+            "sync4k_p95_ms": 3.378133
+          },
+          "encrypted": {
+            "seq_mib_s": 163.42615205906137,
+            "seq_write_ms": 397.221185,
+            "seq_fsync_ms": 386.007193,
+            "write4k_p95_ms": 0.075592,
+            "sync4k_p95_ms": 4.149299
+          },
+          "previous": {
+            "seq_mib_s": 130.71819346100435,
+            "seq_write_ms": 586.710933,
+            "seq_fsync_ms": 392.494766,
+            "write4k_p95_ms": 0.1225,
+            "sync4k_p95_ms": 4.119984
+          }
+        },
+        {
+          "plain": {
+            "seq_mib_s": 232.1043889489298,
+            "seq_write_ms": 206.152096,
+            "seq_fsync_ms": 345.323904,
+            "write4k_p95_ms": 0.080812,
+            "sync4k_p95_ms": 4.221234
+          },
+          "encrypted": {
+            "seq_mib_s": 164.07960053139433,
+            "seq_write_ms": 407.625249,
+            "seq_fsync_ms": 372.483915,
+            "write4k_p95_ms": 0.092844,
+            "sync4k_p95_ms": 6.141044
+          },
+          "previous": {
+            "seq_mib_s": 129.4596432369357,
+            "seq_write_ms": 591.738225,
+            "seq_fsync_ms": 396.986885,
+            "write4k_p95_ms": 0.113222,
+            "sync4k_p95_ms": 6.951143
+          }
+        }
+      ]
+    },
+    "flush": {
+      "sequential_MiB": 16,
+      "random_samples_per_trial_and_policy": 16,
+      "medians": {
+        "plain": {
+          "seq_mib_s": 136.3461282812548,
+          "seq_write_ms": 28.627707,
+          "seq_fsync_ms": 88.720693,
+          "write4k_p95_ms": 0.136997,
+          "sync4k_p95_ms": 8.143224
+        },
+        "encrypted": {
+          "seq_mib_s": 83.90823585556247,
+          "seq_write_ms": 54.154021,
+          "seq_fsync_ms": 135.591604,
+          "write4k_p95_ms": 0.201217,
+          "sync4k_p95_ms": 8.63867
+        },
+        "previous": {
+          "seq_mib_s": 2.9829122319812273,
+          "seq_write_ms": 2630.492567,
+          "seq_fsync_ms": 2042.58497,
+          "write4k_p95_ms": 237.185669,
+          "sync4k_p95_ms": 759.920411
+        }
+      },
+      "trials": [
+        {
+          "plain": {
+            "seq_mib_s": 136.3461282812548,
+            "seq_write_ms": 28.627707,
+            "seq_fsync_ms": 88.720693,
+            "write4k_p95_ms": 0.140513,
+            "sync4k_p95_ms": 8.29075
+          },
+          "encrypted": {
+            "seq_mib_s": 83.90823585556247,
+            "seq_write_ms": 55.092896,
+            "seq_fsync_ms": 135.591604,
+            "write4k_p95_ms": 0.225402,
+            "sync4k_p95_ms": 9.285936
+          },
+          "previous": {
+            "seq_mib_s": 2.68954803015254,
+            "seq_write_ms": 3906.369955,
+            "seq_fsync_ms": 2042.58497,
+            "write4k_p95_ms": 2972.826824,
+            "sync4k_p95_ms": 2082.107592
+          }
+        },
+        {
+          "plain": {
+            "seq_mib_s": 109.54632028193224,
+            "seq_write_ms": 28.020621,
+            "seq_fsync_ms": 118.036316,
+            "write4k_p95_ms": 0.129283,
+            "sync4k_p95_ms": 8.143224
+          },
+          "encrypted": {
+            "seq_mib_s": 60.41464891965713,
+            "seq_write_ms": 54.154021,
+            "seq_fsync_ms": 210.68241,
+            "write4k_p95_ms": 0.196508,
+            "sync4k_p95_ms": 5.890346
+          },
+          "previous": {
+            "seq_mib_s": 2.9829122319812273,
+            "seq_write_ms": 2626.464348,
+            "seq_fsync_ms": 2737.421263,
+            "write4k_p95_ms": 212.646661,
+            "sync4k_p95_ms": 759.920411
+          }
+        },
+        {
+          "plain": {
+            "seq_mib_s": 143.2120491672385,
+            "seq_write_ms": 29.170102,
+            "seq_fsync_ms": 82.552341,
+            "write4k_p95_ms": 0.136997,
+            "sync4k_p95_ms": 3.460249
+          },
+          "encrypted": {
+            "seq_mib_s": 99.39797998206687,
+            "seq_write_ms": 51.49103,
+            "seq_fsync_ms": 109.478036,
+            "write4k_p95_ms": 0.201217,
+            "sync4k_p95_ms": 8.63867
+          },
+          "previous": {
+            "seq_mib_s": 4.304711415734397,
+            "seq_write_ms": 2630.492567,
+            "seq_fsync_ms": 1086.365186,
+            "write4k_p95_ms": 237.185669,
+            "sync4k_p95_ms": 517.129688
+          }
+        }
+      ]
+    }
+  },
+  "fat32_interrupted_io_boundaries": {
+    "crypt-enable": 256,
+    "crypt-write": 68,
+    "crypt-password": 38,
+    "crypt-decrypt-finish": 562,
+    "crypt-encrypt-finish": 480,
+    "crypt-decrypt-batch": 246,
+    "crypt-encrypt-batch": 246
+  }
+}

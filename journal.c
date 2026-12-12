@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "journal.h"
+#include "crypt.h"
 #include "durable.h"
 #include <endian.h>
 #include <errno.h>
@@ -17,10 +18,10 @@ struct journal_header
 };
 
 // Append absolute metadata changes only after their referenced data has been synced.
-int journal_append(int directory, const char *path, const struct snapshot *snapshot,
-                   const uint64_t *previous_bits, size_t previous_words, size_t previous_root_count,
-                   const size_t *dirty_roots, size_t dirty_root_count,
-                   const size_t *dirty_words, size_t dirty_word_count, int *fd, uint64_t *length)
+int journal_append_crypt(int directory, const char *path, const struct snapshot *snapshot,
+                         const uint64_t *previous_bits, size_t previous_words, size_t previous_root_count,
+                         const size_t *dirty_roots, size_t dirty_root_count, const size_t *dirty_words,
+                         size_t dirty_word_count, int *fd, uint64_t *length, const struct store_crypt *crypt)
 {
     size_t metadata_length;
     int result=snapshot_length(snapshot, &metadata_length);
@@ -40,8 +41,10 @@ int journal_append(int directory, const char *path, const struct snapshot *snaps
     }
     size_t maximum=(JOURNAL_LIMIT-sizeof(struct journal_header))/16;
     if (dirty_root_count > maximum || changed > maximum-dirty_root_count) return -E2BIG;
-    size_t size=(sizeof(struct journal_header)+(dirty_root_count+changed)*16+4095)&~(size_t)4095;
-    if (size > JOURNAL_LIMIT-*length) return -E2BIG;
+    size_t overhead=crypt ? CRYPT_RECORD_OVERHEAD : 0;
+    size_t stored=(sizeof(struct journal_header)+(dirty_root_count+changed)*16+overhead+4095)&~(size_t)4095;
+    if (stored > JOURNAL_LIMIT-*length) return -E2BIG;
+    size_t size=stored-overhead;
     unsigned char *bytes=calloc(1, size);
     if (!bytes) return -ENOMEM;
     struct journal_header *header=(struct journal_header *)bytes;
@@ -64,32 +67,62 @@ int journal_append(int directory, const char *path, const struct snapshot *snaps
         { *pairs++=htole64(index); *pairs++=htole64(snapshot->bits[index]); }
     }
     header->checksum=htole64(metadata_checksum(bytes, size));
+    if (crypt)
+    {
+        unsigned char *sealed=NULL;
+        result=crypt_seal(crypt, ".log", *length, bytes, size, &sealed);
+        free(bytes);
+        if (result) return result;
+        bytes=sealed;
+    }
     if (*fd < 0)
     {
         int opened=open_suffix(directory, path, ".log", O_WRONLY|O_CREAT);
         if (opened < 0) { free(bytes); return opened; }
         *fd=opened;
     }
-    result=write_at(*fd, bytes, size, (off_t)*length);
+    result=write_at(*fd, bytes, stored, (off_t)*length);
     free(bytes);
     if (!result && fsync(*fd)) result=-errno;
     if (!result && !*length) result=sync_directory(directory, path);
-    if (!result) *length+=size;
+    if (!result) *length+=stored;
     return result;
 }
 
+// Plaintext journals use the same incremental record encoder.
+int journal_append(int directory, const char *path, const struct snapshot *snapshot,
+                   const uint64_t *previous_bits, size_t previous_words, size_t previous_root_count,
+                   const size_t *dirty_roots, size_t dirty_root_count,
+                   const size_t *dirty_words, size_t dirty_word_count, int *fd, uint64_t *length)
+{
+    return journal_append_crypt(directory, path, snapshot, previous_bits, previous_words, previous_root_count,
+        dirty_roots, dirty_root_count, dirty_words, dirty_word_count, fd, length, NULL);
+}
+
 // Bound a record before inspecting its checksum or any counts from disk.
-static size_t complete_record(unsigned char *bytes, size_t remaining)
+static size_t complete_record(unsigned char *bytes, size_t remaining, size_t overhead)
 {
     if (remaining < sizeof(struct journal_header)) return 0;
     struct journal_header *header=(struct journal_header *)bytes;
     uint64_t size=le64toh(header->length);
-    if (memcmp(header->magic, "DYNLOG02", 8) || size < 4096 || size%4096 || size > remaining) return 0;
+    if (memcmp(header->magic, "DYNLOG02", 8) || size > remaining || size+overhead < 4096 || (size+overhead)%4096) return 0;
     uint64_t saved=header->checksum;
     header->checksum=0;
     uint64_t hash=metadata_checksum(bytes, (size_t)size);
     header->checksum=saved;
     return hash==le64toh(saved) ? (size_t)size : 0;
+}
+
+// Find one complete record without interpreting unauthenticated journal fields.
+static size_t read_record(unsigned char *bytes, size_t offset, size_t length, const struct store_crypt *crypt, unsigned char **record)
+{
+    size_t remaining=length-offset;
+    *record=bytes+offset;
+    if (!crypt) return complete_record(*record, remaining, 0);
+    size_t size;
+    if (crypt_unseal(crypt, ".log", offset, *record, remaining, record, &size)) return 0;
+    if (size<4096-CRYPT_RECORD_OVERHEAD) return 0;
+    return complete_record(*record, size, CRYPT_RECORD_OVERHEAD)==size ? size+CRYPT_RECORD_OVERHEAD : 0;
 }
 
 // Validate indices before growing arrays or applying any part of a complete record.
@@ -145,7 +178,7 @@ static int apply_record(unsigned char *bytes, size_t length, struct snapshot *sn
 }
 
 // Recover complete consecutive checkpoints and ignore only a torn final suffix.
-int journal_replay(int directory, const char *path, struct snapshot *snapshot, int *replayed)
+int journal_replay_crypt(int directory, const char *path, struct snapshot *snapshot, int *replayed, const struct store_crypt *crypt)
 {
     *replayed=0;
     int fd=open_suffix(directory, path, ".log", O_RDONLY);
@@ -163,20 +196,21 @@ int journal_replay(int directory, const char *path, struct snapshot *snapshot, i
     uint64_t previous=0;
     for (size_t offset=0; offset < length;)
     {
-        size_t size=complete_record(bytes+offset, length-offset);
+        unsigned char *record;
+        size_t size=read_record(bytes, offset, length, crypt, &record);
         if (!size)
         {
             // Later valid metadata proves this is interior damage, not an interrupted append.
             for (size_t later=offset+4096; later < length; later+=4096)
-                if (complete_record(bytes+later, length-later)) { result=-EIO; break; }
+                if (read_record(bytes, later, length, crypt, &record)) { result=-EIO; break; }
             break;
         }
-        struct journal_header *header=(struct journal_header *)(bytes+offset);
+        struct journal_header *header=(struct journal_header *)record;
         uint64_t sequence=le64toh(header->sequence);
         if (!sequence || (previous && (previous==UINT64_MAX || sequence!=previous+1))) { result=-EIO; break; }
         int apply=sequence > snapshot->sequence;
         if (apply && (snapshot->sequence==UINT64_MAX || sequence!=snapshot->sequence+1)) { result=-EIO; break; }
-        result=apply_record(bytes+offset, size, snapshot, apply);
+        result=apply_record(record, size-(crypt ? CRYPT_RECORD_OVERHEAD : 0), snapshot, apply);
         if (result) break;
         if (apply) *replayed=1;
         previous=sequence;
@@ -185,6 +219,12 @@ int journal_replay(int directory, const char *path, struct snapshot *snapshot, i
     free(bytes);
     if (!result) result=snapshot_validate(snapshot);
     return result;
+}
+
+// Replay legacy and current plaintext logs without a key.
+int journal_replay(int directory, const char *path, struct snapshot *snapshot, int *replayed)
+{
+    return journal_replay_crypt(directory, path, snapshot, replayed, NULL);
 }
 
 // Remove obsolete records only after their replacement is durable.

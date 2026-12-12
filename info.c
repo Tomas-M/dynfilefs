@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "journal.h"
+#include "crypt.h"
 #include "durable.h"
 #include "report.h"
 #include <dirent.h>
@@ -30,12 +31,12 @@ static int inspect_lock(const char *path, int *lock)
 }
 
 // Watch the containing directory too: a short mount may create and remove its lock between checks.
-static int info_files(const char *path, struct stat files[5])
+static int info_files(const char *path, struct stat files[6])
 {
-    const char *suffixes[]={"", ".work", ".log", ".snapshots"};
-    memset(files, 0, 5*sizeof(*files));
+    const char *suffixes[]={"", ".work", ".log", ".snapshots", ".crypt.key"};
+    memset(files, 0, 6*sizeof(*files));
     char name[PATH_MAX];
-    for (size_t i=0; i < 4; i++)
+    for (size_t i=0; i < 5; i++)
     {
         int result=storage_name(name, path, suffixes[i]);
         if (result) return result;
@@ -46,7 +47,7 @@ static int info_files(const char *path, struct stat files[5])
     char *slash=strrchr(name, '/');
     if (slash) slash[slash==name ? 1 : 0]=0;
     else strcpy(name, ".");
-    return stat(name, &files[4]) ? -errno : 0;
+    return stat(name, &files[5]) ? -errno : 0;
 }
 
 // Merge occupancy without the live allocator's caches and free-run indexes.
@@ -149,7 +150,7 @@ static int inspect_legacy(int fd, struct storage_info *info)
 }
 
 // Recover metadata in memory only, keeping inspection free of automatic snapshots and disk writes.
-static int inspect_state(const char *path, struct storage_info *info, enum snapshot_format format, const char *const *hidden, size_t hidden_count, char **report)
+static int inspect_state(const char *path, struct storage_info *info, enum snapshot_format format, const char *const *hidden, size_t hidden_count, char **report, const char *password)
 {
     struct snapshot current={0}, saved={0};
     struct snapshot_record *records=NULL;
@@ -159,7 +160,8 @@ static int inspect_state(const char *path, struct storage_info *info, enum snaps
     int result=storage_path(path, &directory, &base);
     if (result) return result;
     int fd=-1;
-    result=snapshot_read_at(directory, base, "", &current);
+    struct store_crypt *crypt=NULL;
+    result=snapshot_open(directory, base, password, &crypt, &current);
     if (result==-EPROTONOSUPPORT)
     {
         fd=open_suffix(directory, base, "", O_RDONLY);
@@ -171,7 +173,7 @@ static int inspect_state(const char *path, struct storage_info *info, enum snaps
     }
     if (result) goto out;
     if (current.id || !current.size) { result=-EIO; goto out; }
-    result=snapshot_read_at(directory, base, ".work", &saved);
+    result=snapshot_read_crypt(directory, base, ".work", crypt, &saved);
     if (result!=-ENOENT)
     {
         if (!result && (saved.id || !saved.size || saved.part_size!=current.part_size)) result=-EIO;
@@ -184,16 +186,16 @@ static int inspect_state(const char *path, struct storage_info *info, enum snaps
     }
     else result=0;
     int replayed;
-    if (!result) result=journal_replay(AT_FDCWD, path, &current, &replayed);
+    if (!result) result=journal_replay_crypt(directory, base, &current, &replayed, crypt);
     if (!result) result=merge_pins(&bits, &words, &current);
     if (result) goto out;
     uint64_t *ids=NULL; size_t id_count=0;
-    result=snapshot_ids(directory, base, &ids, &id_count);
+    result=snapshot_ids_crypt(directory, base, crypt, &ids, &id_count);
     for (size_t index=0; !result && index<id_count; index++)
     {
         uint64_t id=ids[index]; char suffix[64];
         snprintf(suffix, sizeof(suffix), ".snapshots/%016" PRIx64 ".snap", id);
-        result=snapshot_read_at(directory, base, suffix, &saved);
+        result=snapshot_read_crypt(directory, base, suffix, crypt, &saved);
         if (!result && (saved.id!=id || saved.part_size!=current.part_size)) result=-EIO;
         if (!result) result=merge_pins(&bits, &words, &saved);
         if (!result && count==capacity)
@@ -226,10 +228,13 @@ static int inspect_state(const char *path, struct storage_info *info, enum snaps
     if (!result) result=reusable_parts(path, &current, bits, words, &info->reusable);
     if (!result)
     {
-        info->version=DYN_FORMAT; info->size=current.size; info->split=current.part_size; info->parent=current.parent;
+        info->version=crypt ? CRYPT_FORMAT : DYN_FORMAT;
+        info->size=current.size; info->split=current.part_size; info->parent=current.parent;
+        info->encryption=crypt_mode(crypt); info->encryption_percent=crypt_percent(crypt);
         if (report) result=snapshot_report(records, count, current.parent, format, hidden, hidden_count, report);
     }
 out:
+    crypt_close(crypt);
     close(directory); free(base);
     for (size_t i=0; i < count; i++) free((char *)records[i].name);
     free(records); free(bits);
@@ -238,26 +243,26 @@ out:
 }
 
 // Reject an active mount and retry any publication observed during a read-only inspection.
-static int inspect_storage(const char *path, struct storage_info *info, enum snapshot_format format, const char *const *hidden, size_t hidden_count, char **report)
+static int inspect_storage(const char *path, struct storage_info *info, enum snapshot_format format, const char *const *hidden, size_t hidden_count, char **report, const char *password)
 {
     for (int attempt=0; attempt < 3; attempt++)
     {
         int lock=-1, result=inspect_lock(path, &lock);
         if (result) { if (lock >= 0) close(lock); if (result==-EAGAIN) continue; return result; }
-        struct stat before[5], after[5];
+        struct stat before[6], after[6];
         result=info_files(path, before);
         if (result) { if (lock >= 0) close(lock); return result; }
         memset(info, 0, sizeof(*info));
         info->automatic_snapshots=-1;
         info->matches_parent=-1;
         if (report) *report=NULL;
-        result=inspect_state(path, info, format, hidden, hidden_count, report);
+        result=inspect_state(path, info, format, hidden, hidden_count, report, password);
         int end_lock=-1, error=inspect_lock(path, &end_lock), changed=0;
         if (!error) error=info_files(path, after);
         if (end_lock >= 0) close(end_lock);
         if (lock >= 0) close(lock);
         if (!error)
-            for (size_t i=0; i < 5; i++)
+            for (size_t i=0; i < 6; i++)
             {
                 int same_file=before[i].st_dev==after[i].st_dev && before[i].st_ino==after[i].st_ino;
                 int same_size=before[i].st_size==after[i].st_size;
@@ -279,12 +284,24 @@ static int inspect_storage(const char *path, struct storage_info *info, enum sna
 // Inspect exact post-recovery capacity without mounting or committing anything.
 int storage_inspect(const char *path, struct storage_info *info)
 {
-    return inspect_storage(path, info, SNAPSHOT_TEXT, NULL, 0, NULL);
+    return storage_inspect_password(path, info, NULL);
+}
+
+// Inspect the saved checkpoint after authenticating the supplied password.
+int storage_inspect_password(const char *path, struct storage_info *info, const char *password)
+{
+    return inspect_storage(path, info, SNAPSHOT_TEXT, NULL, 0, NULL, password);
 }
 
 // Render the stored ancestry before choosing a mount-time restore target.
 int storage_snapshot_inspect(const char *path, enum snapshot_format format, const char *const *hidden, size_t hidden_count, char **result)
 {
+    return storage_snapshot_inspect_password(path, format, hidden, hidden_count, result, NULL);
+}
+
+// Render the opened catalog without publishing recovery writes.
+int storage_snapshot_inspect_password(const char *path, enum snapshot_format format, const char *const *hidden, size_t hidden_count, char **result, const char *password)
+{
     struct storage_info info;
-    return inspect_storage(path, &info, format, hidden, hidden_count, result);
+    return inspect_storage(path, &info, format, hidden, hidden_count, result, password);
 }

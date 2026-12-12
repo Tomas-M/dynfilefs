@@ -9,6 +9,31 @@ python3 tests/snapshots.py /absolute/path/to/dynfilefs
 python3 benchmarks/run.py /absolute/path/to/dynfilefs results.json --directory /path/on/test/filesystem --trace
 ```
 
+To compare encrypted and plain writes on the same backing filesystem, run
+
+```sh
+python3 benchmarks/encryption.py /absolute/path/to/dynfilefs --directory /path/on/test/filesystem
+```
+
+Add `--previous /path/to/previous/dynfilefs` to include an earlier encrypted
+build. Each trial writes fresh stores through FUSE with direct I/O. Sequential
+throughput includes the final fsync and the JSON also reports that flush
+separately. Random 4 KiB requests alternate between the mounts. The output
+includes the 95th percentile both for buffered writes and for a write followed
+by its own fsync. The backing filesystem and its mount options determine the
+cost of committing data to disk.
+
+`encryption-4k.c` times XChaCha20-Poly1305 and nonce generation separately.
+Compile it with the target compiler and link the same libsodium archive used by
+the executable under test. The program prints its pointer width and library
+version so that i686 and native measurements can be distinguished.
+
+On the tested i686 build, sealing and authenticating a 4 KiB block took
+7.85 µs on one core. On FAT32 with the `flush` mount option, keeping the
+tag file open reduced the encrypted 4 KiB write latency at the 95th percentile
+from 237 ms to 0.20 ms. The archived results include the plaintext controls,
+per-trial measurements and executable hashes. [i686 write measurements](encrypted-writes.json)
+
 Add `--baseline /path/to/format-500/dynfilefs` to the correctness runner to check
 metadata-only conversion from format 500. The backend fault tests check ENOSPC,
 short writes, synchronization/publication retries, parallel I/O, snapshot lineage,
@@ -16,22 +41,27 @@ interrupted mounts and descriptor-backed reads:
 
 ```sh
 test_dir=$(mktemp -d)
-cc -D_FILE_OFFSET_BITS=64 tests/io.c storage.c format.c durable.c journal.c bitmap.c migration.c report.c \
-  -pthread -Wl,--wrap=pwrite,--wrap=pwrite64,--wrap=fsync -o "$test_dir/io"
+cc -D_FILE_OFFSET_BITS=64 tests/io.c storage.c format.c durable.c journal.c bitmap.c migration.c report.c crypt.c \
+  $(pkg-config --cflags --libs libsodium) -pthread -Wl,--wrap=pwrite,--wrap=pwrite64,--wrap=fsync -o "$test_dir/io"
 "$test_dir/io" "$test_dir"
-cc -D_FILE_OFFSET_BITS=64 tests/cache.c storage.c format.c durable.c journal.c bitmap.c migration.c report.c \
-  -pthread -Wl,--wrap=pread,--wrap=pread64,--wrap=pwrite,--wrap=pwrite64,--wrap=fsync -o "$test_dir/cache"
+cc -D_FILE_OFFSET_BITS=64 tests/cache.c storage.c format.c durable.c journal.c bitmap.c migration.c report.c crypt.c \
+  $(pkg-config --cflags --libs libsodium) -pthread -Wl,--wrap=pread,--wrap=pread64,--wrap=pwrite,--wrap=pwrite64,--wrap=fsync -o "$test_dir/cache"
 "$test_dir/cache" "$test_dir"
 cc -DTEST_ALLOC_FAILURE tests/bitmap.c bitmap.c \
   -Wl,--wrap=malloc,--wrap=calloc -o "$test_dir/bitmap"
 "$test_dir/bitmap"
-cc -D_FILE_OFFSET_BITS=64 tests/journal.c format.c durable.c journal.c -o "$test_dir/journal"
+cc -D_FILE_OFFSET_BITS=64 tests/journal.c format.c durable.c journal.c crypt.c \
+  $(pkg-config --cflags --libs libsodium) -pthread -o "$test_dir/journal"
 "$test_dir/journal" "$test_dir"
-cc -D_FILE_OFFSET_BITS=64 tests/lock.c format.c durable.c -Wl,--wrap=flock,--wrap=fsync -o "$test_dir/lock"
+cc -D_FILE_OFFSET_BITS=64 tests/lock.c format.c durable.c crypt.c \
+  $(pkg-config --cflags --libs libsodium) -pthread -Wl,--wrap=flock,--wrap=fsync -o "$test_dir/lock"
 "$test_dir/lock" "$test_dir"
-cc -D_FILE_OFFSET_BITS=64 tests/snapshots.c storage.c format.c durable.c journal.c bitmap.c migration.c report.c \
-  -pthread -Wl,--wrap=pwrite,--wrap=pwrite64,--wrap=fsync -o "$test_dir/snapshots"
+cc -D_FILE_OFFSET_BITS=64 tests/snapshots.c storage.c format.c durable.c journal.c bitmap.c migration.c report.c crypt.c \
+  $(pkg-config --cflags --libs libsodium) -pthread -Wl,--wrap=pwrite,--wrap=pwrite64,--wrap=fsync -o "$test_dir/snapshots"
 "$test_dir/snapshots" "$test_dir"
+cc -D_FILE_OFFSET_BITS=64 tests/crypt-io.c storage.c format.c durable.c journal.c bitmap.c migration.c report.c crypt.c \
+  $(pkg-config --cflags --libs libsodium) -pthread -Wl,--wrap=fsync,--wrap=pwrite,--wrap=pwrite64 -o "$test_dir/crypt-io"
+"$test_dir/crypt-io" "$test_dir/encrypted"
 cc -D_FILE_OFFSET_BITS=64 tests/freeze.c -Wl,--wrap=ioctl -o "$test_dir/freeze"
 "$test_dir/freeze"
 ```
@@ -39,10 +69,13 @@ cc -D_FILE_OFFSET_BITS=64 tests/freeze.c -Wl,--wrap=ioctl -o "$test_dir/freeze"
 Exercise power loss at backing-I/O boundaries on owned FAT32 loop fixtures:
 
 ```sh
-cc -D_FILE_OFFSET_BITS=64 -O1 -g -I. tests/powerloss.c storage.c format.c durable.c journal.c bitmap.c migration.c report.c \
-  -pthread -Wl,--wrap=pwrite,--wrap=pwrite64,--wrap=fsync,--wrap=unlinkat,--wrap=close -o "$test_dir/powerloss"
+cc -D_FILE_OFFSET_BITS=64 -O1 -g -I. tests/powerloss.c storage.c format.c durable.c journal.c bitmap.c migration.c report.c crypt.c \
+  $(pkg-config --cflags --libs libsodium) -pthread -Wl,--wrap=pwrite,--wrap=pwrite64,--wrap=fsync,--wrap=unlinkat,--wrap=close -o "$test_dir/powerloss"
 python3 tests/powerloss.py "$test_dir/powerloss" "$test_dir"
 python3 tests/powerloss.py "$test_dir/powerloss" "$test_dir" conversion
+python3 tests/powerloss.py "$test_dir/powerloss" "$test_dir" crypt-encrypt-batch
+python3 tests/powerloss.py "$test_dir/powerloss" "$test_dir" crypt-decrypt-batch
+python3 tests/powerloss.py "$test_dir/powerloss" "$test_dir" crypt-password
 ```
 
 The test copies raw persisted image bytes while its writer is stopped, performs

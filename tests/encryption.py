@@ -137,6 +137,17 @@ def check_integrity(binary, root, backing):
             assert os.pwrite(disk.fileno(), DATA, 0)==4096
             os.fsync(disk.fileno())
     assert not raw_contains(store, DATA[:48]) and not raw_contains(store, PASSWORD)
+    # A real background mount redirects stdin after the passphrase has been read.
+    invoke(binary, '-f', store, '-m', mount, password=PASSWORD)
+    try:
+        with (mount/'virtual.dat').open('rb', buffering=0) as disk:
+            assert os.pread(disk.fileno(), len(DATA), 0)==DATA
+    finally:
+        subprocess.run(['umount', mount], check=True)
+    for _ in range(300):
+        if not Path(str(store)+'.lock').exists():
+            break
+        time.sleep(.01)
     assert invoke(binary, '-f', store, '--info', password=b'', check=False).returncode
     with Path(str(store)+'.0').open('r+b', buffering=0) as part:
         byte=part.read(1)

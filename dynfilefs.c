@@ -509,7 +509,15 @@ static int read_password(int fd, const char *prompt, char password[PASSWORD_MAX+
         if (tcsetattr(fd, TCSAFLUSH, &saved) && !result) result=-errno;
         if (write(fd, "\n", 1)<0 && !result) result=-errno;
     }
-    close(fd);
+    // FUSE redirects standard streams when daemonizing. Keep these slots occupied
+    // so a backing directory or journal cannot take their place before fuse_main.
+    if (!terminal && fd<=STDERR_FILENO)
+    {
+        int empty=open("/dev/null", O_RDWR|O_CLOEXEC);
+        if ((empty<0 || dup2(empty, fd)<0) && !result) result=-errno;
+        if (empty>=0) close(empty);
+    }
+    else close(fd);
     for (size_t i=0; i<installed; i++) sigaction(signals[i], &previous[i], NULL);
     if (terminal && password_signal)
     {

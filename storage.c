@@ -1333,26 +1333,31 @@ done:
 }
 
 // Keep the password wrapper until all plaintext data and metadata are committed.
-int storage_decrypt(struct storage *storage)
+int storage_decrypt(struct storage *storage, const char *password)
 {
     pthread_mutex_lock(&storage->conversion);
-    enter_barrier(storage);
-    int result=!storage->finished && crypt_mode(storage->crypt)==STORAGE_ENCRYPTED ? sync_locked(storage) : -EBUSY;
-    if (!result) result=begin_conversion(storage, storage->crypt, STORAGE_DECRYPTING);
-    leave_barrier(storage);
+    int result=crypt_mode(storage->crypt)==STORAGE_ENCRYPTED ? crypt_verify_password(storage->crypt, password) : -EBUSY;
+    if (!result)
+    {
+        enter_barrier(storage);
+        result=storage->finished ? -EBUSY : sync_locked(storage);
+        if (!result) result=begin_conversion(storage, storage->crypt, STORAGE_DECRYPTING);
+        leave_barrier(storage);
+    }
     pthread_mutex_unlock(&storage->conversion);
     return result;
 }
 
 // Changing the password does not transform any physical slot.
-int storage_change_password(struct storage *storage, const char *password)
+int storage_change_password(struct storage *storage, const char *current_password, const char *new_password)
 {
-    if (!password || !*password) return -EINVAL;
+    if (!new_password || !*new_password) return -EINVAL;
     pthread_mutex_lock(&storage->conversion);
     enum storage_encryption mode=crypt_mode(storage->crypt);
     int writable=mode==STORAGE_ENCRYPTED || mode==STORAGE_ENCRYPTING;
     int result=writable && !storage->finished ? crypt_error(storage->crypt) : -EBUSY;
-    if (!result) result=crypt_password(storage->crypt, password);
+    if (!result) result=crypt_verify_password(storage->crypt, current_password);
+    if (!result) result=crypt_password(storage->crypt, new_password);
     pthread_mutex_unlock(&storage->conversion);
     return result;
 }

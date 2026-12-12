@@ -278,6 +278,29 @@ static int password_key(const struct key_record *record, const char *password, u
                         (size_t)memory, crypto_pwhash_ALG_ARGON2ID13) ? -ENOMEM : 0;
 }
 
+// Authenticate the passphrase against the current wrapper without storing the passphrase.
+static int unwrap_key(const struct key_record *record, const char *password, unsigned char *master)
+{
+    if (!password || !*password) return -EACCES;
+    unsigned char key[KEY_BYTES];
+    int result=password_key(record, password, key);
+    if (!result && crypto_aead_xchacha20poly1305_ietf_decrypt(master, NULL, NULL, record->wrapped, sizeof(record->wrapped),
+        (const unsigned char *)&record->ops, sizeof(record->ops)+sizeof(record->memory)+sizeof(record->salt),
+        record->nonce, key)) result=-EACCES;
+    sodium_memzero(key, sizeof(key));
+    return result;
+}
+
+// Verify the mounted key before allowing a password change or decryption.
+int crypt_verify_password(const struct store_crypt *crypt, const char *password)
+{
+    unsigned char master[KEY_BYTES];
+    int result=unwrap_key(&crypt->current.key, password, master);
+    if (!result && sodium_memcmp(master, crypt->master, sizeof(master))) result=-EACCES;
+    sodium_memzero(master, sizeof(master));
+    return result;
+}
+
 // Authenticate the password wrapper separately from the mutable conversion fields.
 static int wrap_key(struct store_crypt *crypt, struct key_record *record, const char *password)
 {
@@ -379,12 +402,7 @@ int crypt_open(struct store_crypt **result, int directory, const char *path, con
     struct key_record *record=&pages[index].key;
     struct store_crypt *crypt=new_crypt(directory, path);
     if (!crypt) return -ENOMEM;
-    unsigned char key[KEY_BYTES];
-    error=password_key(record, password, key);
-    if (!error && crypto_aead_xchacha20poly1305_ietf_decrypt(crypt->master, NULL, NULL, record->wrapped, sizeof(record->wrapped),
-        (const unsigned char *)&record->ops, sizeof(record->ops)+sizeof(record->memory)+sizeof(record->salt),
-        record->nonce, key)) error=-EACCES;
-    sodium_memzero(key, sizeof(key));
+    error=unwrap_key(record, password, crypt->master);
     if (!error)
     {
         derive_keys(crypt);

@@ -177,7 +177,7 @@ int main(int argc, char **argv)
     assert(!storage_finish(store)); storage_close(store);
     assert(!storage_open_password(&store, argv[1], 0, 0, 0, NULL, NULL, 0, 0, 0, "private test passphrase"));
     assert(storage_read(store, &value, 1, 0)==1 && value=='C');
-    assert(!storage_decrypt(store));
+    assert(!storage_decrypt(store, "private test passphrase"));
     check_stall((struct fixture){store, 2, 'C', 'D'});
     complete(store);
     assert(!storage_finish(store)); storage_close(store);

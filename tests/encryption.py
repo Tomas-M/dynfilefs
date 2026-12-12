@@ -82,7 +82,17 @@ def check_conversion(binary, root, backing, peer):
             assert os.pread(view.fileno(), 8192, 0)==DATA*2
         for needle in (DATA[:48], RELEASED[:48], SAVED.encode(), DELETED.encode()):
             assert not raw_contains(store, needle), needle
-        invoke(binary, '--change-password', mount, password=CHANGED)
+        header=Path(str(store)+'.crypt.key').read_bytes()
+        assert invoke(binary, '--change-password', mount, password=CHANGED, check=False).returncode
+        assert invoke(binary, '--change-password', mount, password=CHANGED+b'\n'+PASSWORD, check=False).returncode
+        # The mounted daemon also rejects obsolete or unauthenticated direct control writes.
+        with (mount/'encryption').open('wb', buffering=0) as control:
+            for frame in (b'D', b'P'+CHANGED, b'P'+PASSWORD+b'\0', b'P'+PASSWORD+b'\0'+CHANGED+b'\0'):
+                expect_errno(lambda: os.pwrite(control.fileno(), frame, 0), errno.EINVAL)
+            expect_errno(lambda: os.pwrite(control.fileno(), b'D'+CHANGED, 0), errno.EACCES)
+        assert Path(str(store)+'.crypt.key').read_bytes()==header
+        invoke(binary, '--change-password', mount, password=PASSWORD+b'\n'+CHANGED)
+        assert invoke(binary, '--decrypt', mount, password=PASSWORD, check=False).returncode
     assert invoke(binary, '-f', store, '--info', check=False).returncode
     assert invoke(binary, '-f', store, '--info', password=PASSWORD, check=False).returncode
     if peer:
@@ -90,7 +100,7 @@ def check_conversion(binary, root, backing, peer):
     catalog=invoke(binary, '-f', store, '--snapshots', '--json', password=CHANGED)
     assert {SAVED, DELETED}<={point['name'] for point in json.loads(catalog.stdout)['snapshots']}
     with mounted(binary, store, mount, password=CHANGED, interrupt=True) as image:
-        invoke(binary, '--decrypt', mount)
+        invoke(binary, '--decrypt', mount, password=CHANGED)
         progress(mount, 'decrypting', moving=True)
         with image.open('r+b', buffering=0) as disk:
             assert os.pread(disk.fileno(), 7, 4094)==b'working'

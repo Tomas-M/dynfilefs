@@ -372,11 +372,14 @@ If you created an encrypted store with the experimental format 601, decrypt it
 with that binary first. Format 600 stores open directly with this version.
 
 Mounting, `--info` and `--snapshots` prompt on the terminal for an encrypted store.
-Use `--password-fd FD` for automation. The descriptor supplies one passphrase ending
-in a newline or EOF. The encryption and password-change commands prompt twice when
-run interactively and accept the same descriptor option for a new passphrase.
-Both require a nonempty passphrase. The first key record already wraps the data key
-with a key derived using Argon2id.
+Use `--password-fd FD` for automation. Enabling encryption reads the new passphrase.
+Decryption requires the current passphrase. Changing the passphrase requires the
+current passphrase followed by the new one. On a descriptor, separate them with a
+newline. The final passphrase may end with a newline or EOF. Interactive commands
+also ask you to confirm a new passphrase. Each passphrase must be nonempty and fit
+in 1024 bytes. The mounted filesystem verifies the current passphrase for both
+decryption and password changes, including requests from its owner or root.
+The first key record already wraps the data key with a key derived using Argon2id.
 
 Include `.crypt.key`, `.crypt.plan`, `.crypt.redo` and each `.N.tags` companion when
 copying an encrypted or converting store. Before encryption completes, backing files

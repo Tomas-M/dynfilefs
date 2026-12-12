@@ -12,6 +12,7 @@ struct store_crypt;
 int crypt_open(struct store_crypt **result, int directory, const char *path, const char *password);
 int crypt_create(struct store_crypt **result, int directory, const char *path, const char *password);
 void crypt_close(struct store_crypt *crypt);
+int crypt_verify_password(const struct store_crypt *crypt, const char *password);
 int crypt_password(struct store_crypt *crypt, const char *password);
 int crypt_begin(struct store_crypt *crypt, enum storage_encryption mode, const uint64_t *parts, size_t count);
 int crypt_complete(struct store_crypt *crypt);

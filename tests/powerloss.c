@@ -159,12 +159,12 @@ static void fault_crypto(struct storage *store, const char *operation, unsigned 
         armed=1; finish_conversion(store); return;
     }
     finish_conversion(store);
-    if (!strcmp(operation,"crypt-decrypt-batch") || !strcmp(operation,"crypt-decrypt-finish")) assert(!storage_decrypt(store));
+    if (!strcmp(operation,"crypt-decrypt-batch") || !strcmp(operation,"crypt-decrypt-finish")) assert(!storage_decrypt(store,previous_password));
     if (!strcmp(operation,"crypt-decrypt-finish")) assert(storage_convert_encryption(store)==1);
     armed=1;
     if (!strcmp(operation,"crypt-decrypt-batch")) assert(storage_convert_encryption(store)==1);
     else if (!strcmp(operation,"crypt-decrypt-finish")) finish_conversion(store);
-    else if (!strcmp(operation,"crypt-password")) assert(!storage_change_password(store,next_password));
+    else if (!strcmp(operation,"crypt-password")) assert(!storage_change_password(store,previous_password,next_password));
     else
     {
         assert(!strcmp(operation,"crypt-write"));

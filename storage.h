@@ -37,8 +37,8 @@ int storage_snapshot_inspect_password(const char *path, enum snapshot_format for
 int storage_open(struct storage **result, const char *path, uint64_t size, uint64_t increase, uint64_t split, const char *restore, const uint64_t *protect, size_t protected_count, int automatic_snapshots, size_t automatic_limit);
 int storage_open_password(struct storage **result, const char *path, uint64_t size, uint64_t increase, uint64_t split, const char *restore, const uint64_t *protect, size_t protected_count, int automatic_snapshots, size_t automatic_limit, const char *password);
 int storage_encrypt(struct storage *storage, const char *password);
-int storage_decrypt(struct storage *storage);
-int storage_change_password(struct storage *storage, const char *password);
+int storage_decrypt(struct storage *storage, const char *password);
+int storage_change_password(struct storage *storage, const char *current_password, const char *new_password);
 // Process one batch. A positive result requests another batch.
 int storage_convert_encryption(struct storage *storage);
 void storage_close(struct storage *storage);

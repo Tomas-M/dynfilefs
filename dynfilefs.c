@@ -291,16 +291,26 @@ static int dynfilefs_write(const char *path, const char *buffer, size_t size, of
     if (!strcmp(path, encryption_path))
     {
         if (fuse_get_context()->uid!=getuid()) return -EACCES;
-        int complete=offset==0 && size && size<=PASSWORD_MAX+1;
-        if (!complete || memchr(buffer, 0, size)) return -EINVAL;
+        if (offset || size<2 || size>2*PASSWORD_MAX+2 || memchr(buffer, '\n', size)) return -EINVAL;
         if (!conversion_started) return -EAGAIN;
-        char password[PASSWORD_MAX+1];
-        memcpy(password, buffer+1, size-1); password[size-1]=0;
+        char fields[2*PASSWORD_MAX+2];
+        memcpy(fields, buffer+1, size-1); fields[size-1]=0;
+        size_t first=strlen(fields);
         int result=-EINVAL;
-        if (buffer[0]=='D' && size==1) result=storage_decrypt(disk);
-        if (buffer[0]=='E' && size>1) result=storage_encrypt(disk, password);
-        if (buffer[0]=='P' && size>1) result=storage_change_password(disk, password);
-        sodium_memzero(password, sizeof(password));
+        if (first && first<=PASSWORD_MAX)
+        {
+            if (buffer[0]=='D' && size==first+1) result=storage_decrypt(disk, fields);
+            if (buffer[0]=='E' && size==first+1) result=storage_encrypt(disk, fields);
+            // A change contains current and new passphrases separated by exactly one NUL.
+            if (buffer[0]=='P' && size>first+2)
+            {
+                char *next=fields+first+1;
+                size_t second=strlen(next);
+                if (second<=PASSWORD_MAX && size==first+second+2)
+                    result=storage_change_password(disk, fields, next);
+            }
+        }
+        sodium_memzero(fields, sizeof(fields));
         if (!result)
         {
             pthread_mutex_lock(&conversion_mutex);
@@ -432,7 +442,7 @@ static void usage(const char *program)
     printf("  --restore NAME       Start from a saved point; also available as -o restore=NAME.\n");
     printf("  --protect ID         Retain an exact snapshot ID throughout this mount; repeat for more IDs.\n");
     printf("  --no-auto-snapshots  Mount without automatic startup or clean-end snapshots.\n");
-    printf("  --password-fd FD     Read the passphrase from this open descriptor, one line or EOF.\n");
+    printf("  --password-fd FD     Read one passphrase, or current and new on separate lines for a change.\n");
     printf("  --encrypt DIR        Encrypt the mounted store in place in the background.\n");
     printf("  --decrypt DIR        Decrypt the mounted store in place in the background.\n");
     printf("  --change-password DIR  Replace the passphrase on a mounted encrypted store.\n");
@@ -512,7 +522,7 @@ static int read_password(int fd, const char *prompt, char password[PASSWORD_MAX+
 // Send one command to the owner-only FUSE control file.
 static int encryption_command(int action, const char *mount, int password_fd)
 {
-    char command[PASSWORD_MAX+2]={(char)action}, path[PATH_MAX];
+    char command[2*PASSWORD_MAX+3]={(char)action}, path[PATH_MAX];
     int error=storage_name(path, mount, encryption_path), fd=-1;
     if (!error)
     {
@@ -526,18 +536,28 @@ static int encryption_command(int action, const char *mount, int password_fd)
             if (fs.f_type!=FUSE_FILESYSTEM_MAGIC || !control) error=-ENODEV;
         }
     }
-    if (!error && action!='D') error=read_password(password_fd, "New passphrase: ", command+1);
-    if (!error && action!='D' && !command[1]) error=-ENOKEY;
+    char *passphrase=command+1;
+    int first_fd=password_fd;
+    // read_password closes its descriptor; retain the second line for a change.
+    if (!error && action=='P' && password_fd>=0 && (first_fd=dup(password_fd))<0) error=-errno;
+    if (!error) error=read_password(first_fd, action=='E' ? "New passphrase: " : "Current passphrase: ", passphrase);
+    if (!error && !*passphrase) error=-ENOKEY;
+    if (!error && action=='P')
+    {
+        passphrase+=strlen(passphrase)+1;
+        error=read_password(password_fd, "New passphrase: ", passphrase);
+        if (!error && !*passphrase) error=-ENOKEY;
+    }
     if (!error && action!='D' && password_fd<0)
     {
         char confirmation[PASSWORD_MAX+1];
         error=read_password(-1, "Confirm passphrase: ", confirmation);
-        if (!error && strcmp(command+1, confirmation)) error=-EINVAL;
+        if (!error && strcmp(passphrase, confirmation)) error=-EINVAL;
         sodium_memzero(confirmation, sizeof(confirmation));
     }
     if (!error)
     {
-        size_t length=strlen(command);
+        size_t length=(size_t)(passphrase-command)+strlen(passphrase);
         ssize_t count=write(fd, command, length);
         if (count<0) error=-errno;
         else if ((size_t)count!=length) error=-EIO;
@@ -545,6 +565,7 @@ static int encryption_command(int action, const char *mount, int password_fd)
     if (fd>=0) close(fd);
     sodium_memzero(command, sizeof(command));
     if (error==-ENOKEY) fprintf(stderr, "A nonempty passphrase is required.\n");
+    else if (error==-EACCES && action!='E' && fd>=0) fprintf(stderr, "Incorrect current password.\n");
     else if (error) fprintf(stderr, "Encryption command failed: %s\n", strerror(-error));
     return !!error;
 }
@@ -692,9 +713,9 @@ int main(int argc, char **argv)
     {
         int report=info || snapshots || json;
         int unexpected_options=mount_options || report || tsv || hidden_count;
-        int unexpected_arguments=*file || optind!=argc || (action=='D' && password_fd>=0);
+        int unexpected_arguments=*file || optind!=argc;
         if (unexpected_options || unexpected_arguments)
-        { fprintf(stderr, "An encryption command takes a mount directory and an optional passphrase descriptor for a new passphrase.\n"); return 1; }
+        { fprintf(stderr, "An encryption command takes a mount directory and an optional passphrase descriptor.\n"); return 1; }
         return encryption_command(action, conversion_mount, password_fd);
     }
     if (!*file && optind < argc) file=argv[optind++];
